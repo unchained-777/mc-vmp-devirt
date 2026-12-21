@@ -1,0 +1,23 @@
+# Сборка
+build/
+out/
+cmake-build-*/
+compile_commands.json
+
+# Бинарники и отладочные файлы
+*.exe
+*.dll
+*.lib
+*.a
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.exp
+
+# IDE
+.vs/
+.vscode/
+.idea/
+.cache/
