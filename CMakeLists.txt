@@ -33,3 +33,15 @@ add_executable(test_x64_emu tests/test_x64_emu.cpp)
 target_link_libraries(test_x64_emu PRIVATE mcvmp)
 mcvmp_enable_warnings(test_x64_emu)
 add_test(NAME x64_emu COMMAND test_x64_emu)
+
+add_library(mcvmp_fixture STATIC
+    fixture/vmp_fixture.cpp
+)
+target_include_directories(mcvmp_fixture PUBLIC fixture)
+target_link_libraries(mcvmp_fixture PUBLIC mcvmp)
+mcvmp_enable_warnings(mcvmp_fixture)
+
+add_executable(test_fixture_smoke tests/test_fixture_smoke.cpp)
+target_link_libraries(test_fixture_smoke PRIVATE mcvmp_fixture)
+mcvmp_enable_warnings(test_fixture_smoke)
+add_test(NAME fixture_smoke COMMAND test_fixture_smoke)
