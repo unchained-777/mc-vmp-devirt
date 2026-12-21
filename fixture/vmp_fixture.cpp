@@ -408,6 +408,10 @@ struct BytecodeEncoder {
                 buf.push_back(raw);
                 break;
             }
+            case OperandKind::Slot4Plain: {
+                buf.push_back(static_cast<std::uint8_t>((insn.slot & 0x0F) | (rng->next() & 0xF0ull)));
+                break;
+            }
             case OperandKind::Imm64XorKey: {
                 const std::uint64_t raw = insn.imm ^ key_handler;
                 for (int i = 0; i < 8; ++i) {
@@ -415,10 +419,22 @@ struct BytecodeEncoder {
                 }
                 break;
             }
+            case OperandKind::Imm64Plain: {
+                for (int i = 0; i < 8; ++i) {
+                    buf.push_back(static_cast<std::uint8_t>(insn.imm >> (8 * i)));
+                }
+                break;
+            }
             case OperandKind::Imm32XorKey: {
                 const std::uint32_t raw = static_cast<std::uint32_t>(insn.imm) ^ static_cast<std::uint32_t>(key_handler & 0xFFFFFFFFull);
                 for (int i = 0; i < 4; ++i) {
                     buf.push_back(static_cast<std::uint8_t>(raw >> (8 * i)));
+                }
+                break;
+            }
+            case OperandKind::Imm32Plain: {
+                for (int i = 0; i < 4; ++i) {
+                    buf.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(insn.imm) >> (8 * i)));
                 }
                 break;
             }
@@ -490,6 +506,11 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
     const std::int32_t flags_off = static_cast<std::int32_t>(ctx.flags_slot * 8);
 
     std::vector<int> pool = ctx.scratch;
+    if (spec.op == VmOp::Shl64 || spec.op == VmOp::Shr64) {
+        // Сдвиг использует CL; временные регистры не должны пересекаться с RCX,
+        // иначе mov ecx / pop rcx затрут сохраняемое значение.
+        pool.erase(std::remove(pool.begin(), pool.end(), REG_RCX), pool.end());
+    }
     for (std::size_t i = pool.size(); i > 1; --i) {
         const std::size_t j = static_cast<std::size_t>(rng.below(i));
         std::swap(pool[i - 1], pool[j]);

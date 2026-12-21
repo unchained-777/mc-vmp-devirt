@@ -67,10 +67,16 @@ const char* operand_kind_name(OperandKind kind) {
             return "none";
         case OperandKind::Slot4XorKey:
             return "slot4^k";
+        case OperandKind::Slot4Plain:
+            return "slot4";
         case OperandKind::Imm64XorKey:
             return "imm64^k";
+        case OperandKind::Imm64Plain:
+            return "imm64";
         case OperandKind::Imm32XorKey:
             return "imm32^k";
+        case OperandKind::Imm32Plain:
+            return "imm32";
     }
     return "?";
 }

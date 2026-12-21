@@ -26,6 +26,7 @@ add_library(mcvmp STATIC
     src/vmp_defs.cpp
     src/vmp_scan.cpp
     src/vmp_profile.cpp
+    src/vmp_classify.cpp
 )
 target_include_directories(mcvmp PUBLIC include)
 mcvmp_enable_warnings(mcvmp)

@@ -54,8 +54,11 @@ enum class VmCond : std::uint8_t {
 enum class OperandKind : std::uint8_t {
     None = 0,
     Slot4XorKey,    // байт операнда: (raw ^ key) & 0x0F — номер слота контекста
+    Slot4Plain,     // байт операнда: raw & 0x0F
     Imm64XorKey,    // 8 байт: LE64 ^ key (полный 64-битный ключ)
-    Imm32XorKey     // 4 байта: LE32 ^ (key & 0xFFFFFFFF), результат zero-extend
+    Imm64Plain,     // 8 байт: LE64
+    Imm32XorKey,    // 4 байта: LE32 ^ (key & 0xFFFFFFFF), результат zero-extend
+    Imm32Plain      // 4 байта: LE32, результат zero-extend
 };
 
 enum class VmRole : std::uint8_t { Vip = 0, Vsp, Key, Table, Ctx };

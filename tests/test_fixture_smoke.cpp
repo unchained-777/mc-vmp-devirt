@@ -9,7 +9,7 @@
 int main() {
     using namespace mcvmp;
     int failures = 0;
-    for (std::uint64_t seed = 1; seed <= 5; ++seed) {
+    for (std::uint64_t seed = 1; seed <= 20; ++seed) {
         const FixtureImage fixture = generate_fixture(seed);
         PeImage pe;
         std::string error;
@@ -102,6 +102,30 @@ int main() {
                 if (profile.table_va != fixture.table_va || profile.bytecode_va != fixture.entries[i].bytecode_va) {
                     std::printf("[FAIL] seed %llu: table_va/bytecode_va\n", static_cast<unsigned long long>(seed));
                     ++failures;
+                }
+                if (i == 0) {
+                    ClassifiedTable classified;
+                    std::string cerr;
+                    if (!classify_table(pe, profile, classified, &cerr)) {
+                        std::printf("[FAIL] seed %llu: classify_table: %s\n", static_cast<unsigned long long>(seed),
+                                    cerr.c_str());
+                        ++failures;
+                    } else {
+                        for (int idx = 0; idx < 64; ++idx) {
+                            const HandlerInfo& got = classified.handlers[static_cast<std::size_t>(idx)];
+                            const FixtureHandlerTruth& want = fixture.handlers[static_cast<std::size_t>(idx)];
+                            if (!got.valid || got.op != want.op || got.operand != want.operand ||
+                                (want.op == VmOp::Jcc && got.cond != want.cond)) {
+                                std::printf("[FAIL] seed %llu: handler[%d] got %s/%s want %s/%s\n",
+                                            static_cast<unsigned long long>(seed), idx, vm_op_name(got.op),
+                                            got.op == VmOp::Jcc ? vm_cond_name(got.cond) : operand_kind_name(got.operand),
+                                            vm_op_name(want.op),
+                                            want.op == VmOp::Jcc ? vm_cond_name(want.cond) : operand_kind_name(want.operand));
+                                ++failures;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
