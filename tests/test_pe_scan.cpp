@@ -124,10 +124,25 @@ int main(int argc, char** argv) {
         expect(scan_vm_entries(pe_bad_prologue).empty(), "вход с неподходящим прологом vm_entry отброшен");
     }
 
-    // --- Ложные срабатывания на обычном PE ---
+    // --- Ложные срабатывания на обычном PE без VM ---
+    {
+        // Затираем stub'ы фикстуры: получается валидный PE с обычным кодом без VM-входов.
+        std::vector<std::uint8_t> plain = generate_fixture(7).file;
+        for (std::size_t offset = 0x400; offset < 0x400 + 0x40; ++offset) {
+            plain[offset] = 0xCC;
+        }
+        PeImage pe_plain;
+        std::string error;
+        expect(pe_plain.parse(plain, &error), "обычный PE без VM разобран");
+        const std::vector<VmEntryPoint> false_positives = scan_vm_entries(pe_plain);
+        expect(false_positives.empty(), "на обычном PE без VM-входов ложных срабатываний нет");
+    }
+
+    // --- Проверка на собственном бинарнике (на Windows это PE, на Linux — ELF) ---
     if (argc >= 2) {
         PeImage self;
         std::string error;
+#ifdef _WIN32
         if (!self.parse_file(argv[1], &error)) {
             std::printf("[FAIL] не удалось разобрать собственный бинарник: %s\n", error.c_str());
             ++g_failures;
@@ -140,10 +155,17 @@ int main(int argc, char** argv) {
                 std::printf("[ ok ] на обычном exe (сборка теста) VM-входов не найдено\n");
             }
         }
-    } else {
+#else
+        // На Linux собственный бинарник — ELF; PE-парсер должен отказать без падения.
+        expect(!self.parse_file(argv[1], &error) && !error.empty(), "ELF корректно отвергается PE-парсером");
+#endif
+    }
+#ifdef _WIN32
+    else {
         std::printf("[FAIL] не передан путь к собственному exe\n");
         ++g_failures;
     }
+#endif
 
     if (g_failures == 0) {
         std::printf("all pe/scan tests passed\n");
