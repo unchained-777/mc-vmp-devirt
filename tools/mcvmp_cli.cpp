@@ -8,6 +8,7 @@
 
 #include "mcvmp/pe_image.h"
 #include "mcvmp/vmp_devirt.h"
+#include "mcvmp/vmp_unpack.h"
 #include "vmp_fixture.h"
 
 namespace {
@@ -24,6 +25,10 @@ void print_usage() {
         "  mcvmp devirt <file.exe> [--entry N] [--max-instructions N] [--pseudo]\n"
         "      восстановить профиль VM, классифицировать обработчики и поднять байткод\n"
         "      (--pseudo дополнительно печатает стековую свёртку IR в псевдо-C)\n"
+        "  mcvmp detect <file> [ещё файлы...]\n"
+        "      признаки VMProtect (.fptable, packed layout 3.10+, таблица чанков)\n"
+        "  mcvmp unpack <in.dll> <out.dll>\n"
+        "      статически распаковать VMProtect packed-образ (LZMA1-чанки -> PE)\n"
         "  mcvmp gen-fixture <out.exe> [--seed N]\n"
         "      сгенерировать синтетический защищённый PE для демонстрации\n");
 }
@@ -108,6 +113,85 @@ int cmd_devirt(const std::string& path, std::uint64_t entry_index, int max_instr
     return 0;
 }
 
+int cmd_detect(int argc, char** argv) {
+    if (argc < 3) {
+        print_usage();
+        return 2;
+    }
+    for (int argi = 2; argi < argc; ++argi) {
+        const std::string path = argv[argi];
+        PeImage pe;
+        std::string error;
+        if (!pe.parse_file(path, &error)) {
+            std::printf("%s\n  ошибка: %s\n", path.c_str(), error.c_str());
+            return 1;
+        }
+        const VmProtectInfo info = analyze_vmprotect(pe);
+        std::printf("%s\n", path.c_str());
+        std::printf("  размер: %zu байт; ImageBase 0x%llX; entry RVA 0x%X\n", pe.file.size(),
+                    static_cast<unsigned long long>(pe.image_base), pe.entry_point_rva);
+        std::printf("  вердикт: %s\n", info.summary.c_str());
+        std::printf("  .fptable: %s\n", info.has_fptable ? "да" : "нет");
+        if (info.entry_section_index >= 0) {
+            std::printf("  секция точки входа: %s (энтропия %.3f, virtual-only до неё: %zu)\n",
+                        info.entry_section_name.c_str(), info.entry_entropy, info.virtual_only_sections.size());
+        }
+        if (!info.virtual_only_sections.empty()) {
+            std::printf("  virtual-only секции:");
+            for (const std::string& name : info.virtual_only_sections) {
+                std::printf(" %s", name.c_str());
+            }
+            std::printf("\n");
+        }
+        if (info.packed_3_10) {
+            std::printf("  таблица packed-секций: %s\n", info.pack_table_found ? "найдена" : "не найдена");
+            if (info.pack_table_found) {
+                std::printf("  свойства LZMA: RVA 0x%X (размер %u), чанков %zu\n", info.pack_props_rva,
+                            info.pack_props_size, info.pack_chunks.size());
+                for (std::size_t i = 0; i < info.pack_chunks.size(); ++i) {
+                    std::printf("    [%zu] packed RVA 0x%X -> dest RVA 0x%X\n", i, info.pack_chunks[i].first,
+                                info.pack_chunks[i].second);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int cmd_unpack(const std::string& in_path, const std::string& out_path) {
+    PeImage pe;
+    std::string error;
+    if (!pe.parse_file(in_path, &error)) {
+        std::printf("ошибка: %s\n", error.c_str());
+        return 1;
+    }
+    const VmProtectInfo info = analyze_vmprotect(pe);
+    std::printf("вход: %s\n  %s\n", in_path.c_str(), info.summary.c_str());
+    UnpackedImage unpacked;
+    if (!unpack_vmprotect_packed(pe, unpacked, &error)) {
+        std::printf("ошибка распаковки: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("восстановлено секций: %d (", unpacked.sections_restored);
+    for (std::size_t i = 0; i < unpacked.restored_names.size(); ++i) {
+        std::printf("%s%s", i == 0 ? "" : ", ", unpacked.restored_names[i].c_str());
+    }
+    std::printf(")\n");
+    std::ofstream out(out_path, std::ios::binary);
+    if (!out) {
+        std::printf("ошибка: не удалось открыть на запись %s\n", out_path.c_str());
+        return 1;
+    }
+    out.write(reinterpret_cast<const char*>(unpacked.file.data()),
+              static_cast<std::streamsize>(unpacked.file.size()));
+    if (!out) {
+        std::printf("ошибка записи %s\n", out_path.c_str());
+        return 1;
+    }
+    std::printf("записан %s (%zu байт)\n", out_path.c_str(), unpacked.file.size());
+    return 0;
+}
+
 int cmd_gen_fixture(const std::string& path, std::uint64_t seed) {
     const FixtureImage fixture = generate_fixture(seed);
     std::ofstream out(path, std::ios::binary);
@@ -173,6 +257,16 @@ int main(int argc, char** argv) {
             }
         }
         return cmd_devirt(argv[2], entry_index, static_cast<int>(max_instructions), show_pseudo);
+    }
+    if (command == "detect") {
+        return cmd_detect(argc, argv);
+    }
+    if (command == "unpack") {
+        if (argc != 4) {
+            print_usage();
+            return 2;
+        }
+        return cmd_unpack(argv[2], argv[3]);
     }
     if (command == "gen-fixture") {
         if (argc < 3) {

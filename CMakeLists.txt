@@ -29,6 +29,8 @@ add_library(mcvmp STATIC
     src/vmp_classify.cpp
     src/vmp_lift.cpp
     src/vmp_pseudo.cpp
+    src/lzma1.cpp
+    src/vmp_unpack.cpp
 )
 target_include_directories(mcvmp PUBLIC include)
 mcvmp_enable_warnings(mcvmp)
@@ -54,6 +56,11 @@ add_executable(test_pe_scan tests/test_pe_scan.cpp)
 target_link_libraries(test_pe_scan PRIVATE mcvmp_fixture)
 mcvmp_enable_warnings(test_pe_scan)
 add_test(NAME pe_scan COMMAND test_pe_scan "$<TARGET_FILE:test_pe_scan>")
+
+add_executable(test_unpack tests/test_unpack.cpp)
+target_link_libraries(test_unpack PRIVATE mcvmp)
+mcvmp_enable_warnings(test_unpack)
+add_test(NAME unpack COMMAND test_unpack)
 
 add_executable(mcvmp_cli tools/mcvmp_cli.cpp)
 set_target_properties(mcvmp_cli PROPERTIES OUTPUT_NAME "mcvmp")
