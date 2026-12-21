@@ -23,6 +23,8 @@ enable_testing()
 add_library(mcvmp STATIC
     src/pe_image.cpp
     src/x64_emu.cpp
+    src/vmp_defs.cpp
+    src/vmp_scan.cpp
 )
 target_include_directories(mcvmp PUBLIC include)
 mcvmp_enable_warnings(mcvmp)
