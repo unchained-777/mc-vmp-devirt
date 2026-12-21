@@ -31,6 +31,8 @@ void print_usage() {
         "      статически распаковать VMProtect packed-образ (LZMA1-чанки -> PE)\n"
         "  mcvmp transitions <file>\n"
         "      кандидаты VMProtect-стабов: push imm32; call/jmp в другую исполняемую секцию\n"
+        "  mcvmp sections <file>\n"
+        "      карта секций: флаги, энтропия, original/runtime-кандидат, virtual-only\n"
         "  mcvmp gen-fixture <out.exe> [--seed N]\n"
         "      сгенерировать синтетический защищённый PE для демонстрации\n");
 }
@@ -112,6 +114,37 @@ int cmd_devirt(const std::string& path, std::uint64_t entry_index, int max_instr
     if (show_pseudo) {
         std::cout << "\n--- псевдо-C ---\n" << lift_to_pseudocode(lifted, profile);
     }
+    return 0;
+}
+
+int cmd_sections(const std::string& path) {
+    PeImage pe;
+    std::string error;
+    if (!pe.parse_file(path, &error)) {
+        std::printf("ошибка: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("%s\n", path.c_str());
+    std::printf("  ImageBase 0x%llX, entry RVA 0x%X, секций: %zu\n",
+                static_cast<unsigned long long>(pe.image_base), pe.entry_point_rva, pe.sections.size());
+    std::size_t runtime_count = 0;
+    for (std::size_t i = 0; i < pe.sections.size(); ++i) {
+        const PeSection& s = pe.sections[i];
+        std::string flags;
+        flags += s.readable ? 'r' : '-';
+        flags += s.writable ? 'w' : '-';
+        flags += s.executable ? 'x' : '-';
+        const double entropy = section_entropy(pe, s);
+        const bool runtime = is_runtime_section_candidate(pe, s);
+        const bool virtual_only = s.raw_size == 0 && s.raw_offset == 0 && (s.characteristics & 0x80u) == 0;
+        if (runtime) {
+            ++runtime_count;
+        }
+        std::printf("  [%2zu] %-10s RVA 0x%08X VSize 0x%08X Raw 0x%08X @0x%08X  %s  энтропия %5.3f  %s%s\n", i,
+                    s.name.c_str(), s.virtual_address, s.virtual_size, s.raw_size, s.raw_offset, flags.c_str(), entropy,
+                    runtime ? "runtime" : "original", virtual_only ? " virtual-only" : "");
+    }
+    std::printf("  runtime-кандидатов: %zu\n", runtime_count);
     return 0;
 }
 
@@ -302,6 +335,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_transitions(argv[2]);
+    }
+    if (command == "sections") {
+        if (argc != 3) {
+            print_usage();
+            return 2;
+        }
+        return cmd_sections(argv[2]);
     }
     if (command == "gen-fixture") {
         if (argc < 3) {

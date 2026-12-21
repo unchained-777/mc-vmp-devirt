@@ -224,6 +224,8 @@ int main(int argc, char** argv) {
             expect(!u.stub_runtime && u.target_runtime, "original -> runtime определён по энтропии/имени");
             expect(is_runtime_section_candidate(pe, pe.sections[2]) && !is_runtime_section_candidate(pe, pe.sections[0]),
                    "is_runtime_section_candidate: .vmp0 да, .text нет");
+            expect(section_entropy(pe, pe.sections[2]) > 7.0 && section_entropy(pe, pe.sections[0]) < 1.0,
+                   "section_entropy: .vmp0 высокая, .text низкая");
         }
         const std::vector<SectionTransition> repeated = scan_vmp_transitions(pe);
         expect(repeated.size() == 2, "переход внутри одной секции игнорируется");

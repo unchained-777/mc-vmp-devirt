@@ -40,6 +40,9 @@ struct SectionTransition {
 
 std::vector<SectionTransition> scan_vmp_transitions(const PeImage& pe, std::string* diagnostic = nullptr);
 
+// Энтропия Шеннона raw-содержимого секции (0..8).
+double section_entropy(const PeImage& pe, const PeSection& section);
+
 // Эвристика для распакованных образов: нестандартное имя + executable + энтропия >= 6.9
 // (у оригинального .text энтропия обычно 6.0–6.8, у runtime-секций VMProtect — 6.9–7.9).
 bool is_runtime_section_candidate(const PeImage& pe, const PeSection& section);

@@ -8,26 +8,6 @@
 namespace mcvmp {
 namespace {
 
-double section_entropy(const PeImage& pe, const PeSection& section) {
-    if (section.raw_size == 0 || static_cast<std::uint64_t>(section.raw_offset) + section.raw_size > pe.file.size()) {
-        return 0.0;
-    }
-    const std::uint8_t* data = pe.file.data() + section.raw_offset;
-    std::uint64_t counts[256] = {};
-    for (std::uint32_t i = 0; i < section.raw_size; ++i) {
-        ++counts[data[i]];
-    }
-    double entropy = 0.0;
-    const double n = static_cast<double>(section.raw_size);
-    for (std::uint64_t c : counts) {
-        if (c != 0) {
-            const double p = static_cast<double>(c) / n;
-            entropy -= p * std::log2(p);
-        }
-    }
-    return entropy;
-}
-
 bool is_standard_section_name(const std::string& name) {
     static const char* kStandard[] = {".text", ".rdata", ".data", ".pdata", ".tls", ".rsrc", ".reloc",
                                       ".idata", ".edata", ".CRT", ".xdata", ".bss", ".tbb", ".gfids",
@@ -123,6 +103,26 @@ std::vector<VmEntryPoint> scan_vm_entries(const PeImage& pe, std::string* diagno
         diagnostic->clear();
     }
     return entries;
+}
+
+double section_entropy(const PeImage& pe, const PeSection& section) {
+    if (section.raw_size == 0 || static_cast<std::uint64_t>(section.raw_offset) + section.raw_size > pe.file.size()) {
+        return 0.0;
+    }
+    const std::uint8_t* data = pe.file.data() + section.raw_offset;
+    std::uint64_t counts[256] = {};
+    for (std::uint32_t i = 0; i < section.raw_size; ++i) {
+        ++counts[data[i]];
+    }
+    double entropy = 0.0;
+    const double n = static_cast<double>(section.raw_size);
+    for (std::uint64_t c : counts) {
+        if (c != 0) {
+            const double p = static_cast<double>(c) / n;
+            entropy -= p * std::log2(p);
+        }
+    }
+    return entropy;
 }
 
 bool is_runtime_section_candidate(const PeImage& pe, const PeSection& section) {
