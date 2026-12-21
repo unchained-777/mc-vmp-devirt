@@ -300,6 +300,23 @@ void test_div_idiv() {
     expect(stop.reason == EmuStop::Reason::Ret, "div на 0 не прерывает эмуляцию");
     expect_eq_u64(zero.emu.regs.gpr[REG_RAX], 0, "div на 0: частное 0");
     expect_eq_u64(zero.emu.regs.gpr[REG_RDX], 0, "div на 0: остаток 0");
+
+    Harness d8;
+    // mov ax, 100 (66 B8 64 00); mov bl, 7 (B3 07); div bl (F6 F3); ret -> AH=2, AL=14
+    d8.load({0x66, 0xB8, 0x64, 0x00, 0xB3, 0x07, 0xF6, 0xF3, 0xC3});
+    d8.run();
+    expect_eq_u64(d8.emu.regs.gpr[REG_RAX] & 0xFFFFull, 0x020Eull, "div r8: AH=остаток 2, AL=частное 14");
+
+    Harness s32;
+    // mov eax, -100; mov ecx, 7; cdq (99); idiv ecx (F7 F9); ret
+    s32.load({0xB8, 0x9C, 0xFF, 0xFF, 0xFF,
+              0xB9, 0x07, 0x00, 0x00, 0x00,
+              0x99,
+              0xF7, 0xF9,
+              0xC3});
+    s32.run();
+    expect_eq_u64(s32.emu.regs.gpr[REG_RAX] & 0xFFFFFFFFull, 0xFFFFFFF2ull, "idiv r32: -100/7 = -14");
+    expect_eq_u64(s32.emu.regs.gpr[REG_RDX] & 0xFFFFFFFFull, 0xFFFFFFFEull, "idiv r32: остаток -2");
 }
 
 void test_shld_shrd() {
