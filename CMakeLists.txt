@@ -19,3 +19,15 @@ function(mcvmp_enable_warnings target)
 endfunction()
 
 enable_testing()
+
+add_library(mcvmp STATIC
+    src/pe_image.cpp
+    src/x64_emu.cpp
+)
+target_include_directories(mcvmp PUBLIC include)
+mcvmp_enable_warnings(mcvmp)
+
+add_executable(test_x64_emu tests/test_x64_emu.cpp)
+target_link_libraries(test_x64_emu PRIVATE mcvmp)
+mcvmp_enable_warnings(test_x64_emu)
+add_test(NAME x64_emu COMMAND test_x64_emu)
