@@ -29,6 +29,8 @@ void print_usage() {
         "      признаки VMProtect (.fptable, packed layout 3.10+, таблица чанков)\n"
         "  mcvmp unpack <in.dll> <out.dll>\n"
         "      статически распаковать VMProtect packed-образ (LZMA1-чанки -> PE)\n"
+        "  mcvmp transitions <file>\n"
+        "      кандидаты VMProtect-стабов: push imm32; call/jmp в другую исполняемую секцию\n"
         "  mcvmp gen-fixture <out.exe> [--seed N]\n"
         "      сгенерировать синтетический защищённый PE для демонстрации\n");
 }
@@ -192,6 +194,24 @@ int cmd_unpack(const std::string& in_path, const std::string& out_path) {
     return 0;
 }
 
+int cmd_transitions(const std::string& path) {
+    PeImage pe;
+    std::string error;
+    if (!pe.parse_file(path, &error)) {
+        std::printf("ошибка: %s\n", error.c_str());
+        return 1;
+    }
+    const std::vector<SectionTransition> transitions = scan_vmp_transitions(pe, &error);
+    std::printf("кандидатов переходов (push imm32; call/jmp в другую исполняемую секцию): %zu\n",
+                transitions.size());
+    for (std::size_t i = 0; i < transitions.size(); ++i) {
+        const SectionTransition& t = transitions[i];
+        std::printf("  [%zu] stub %s RVA 0x%X: push 0x%X; %s -> %s RVA 0x%X\n", i, t.stub_section.c_str(),
+                    t.stub_rva, t.imm32, t.opcode == 0xE8 ? "call" : "jmp", t.target_section.c_str(), t.target_rva);
+    }
+    return 0;
+}
+
 int cmd_gen_fixture(const std::string& path, std::uint64_t seed) {
     const FixtureImage fixture = generate_fixture(seed);
     std::ofstream out(path, std::ios::binary);
@@ -267,6 +287,13 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_unpack(argv[2], argv[3]);
+    }
+    if (command == "transitions") {
+        if (argc != 3) {
+            print_usage();
+            return 2;
+        }
+        return cmd_transitions(argv[2]);
     }
     if (command == "gen-fixture") {
         if (argc < 3) {

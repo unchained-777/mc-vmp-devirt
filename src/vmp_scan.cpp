@@ -91,4 +91,56 @@ std::vector<VmEntryPoint> scan_vm_entries(const PeImage& pe, std::string* diagno
     return entries;
 }
 
+std::vector<SectionTransition> scan_vmp_transitions(const PeImage& pe, std::string* diagnostic) {
+    std::vector<SectionTransition> transitions;
+    for (const PeSection& section : pe.sections) {
+        if (!section.executable || section.raw_size < 10 ||
+            static_cast<std::uint64_t>(section.raw_offset) + section.raw_size > pe.file.size()) {
+            continue;
+        }
+        const std::uint8_t* data = pe.file.data() + section.raw_offset;
+        const std::size_t size = section.raw_size;
+        for (std::size_t i = 0; i + 10 <= size; ++i) {
+            if (data[i] != 0x68) {
+                continue;
+            }
+            const std::uint8_t tail = data[i + 5];
+            if (tail != 0xE8 && tail != 0xE9) {
+                continue;
+            }
+            const std::uint64_t stub_rva = static_cast<std::uint64_t>(section.virtual_address) + i;
+            if (stub_rva > 0xFFFFFFFFull) {
+                continue;
+            }
+            const std::uint32_t imm32 = rd32(data + i + 1);
+            const std::int64_t rel = static_cast<std::int32_t>(rd32(data + i + 6));
+            const std::int64_t target = static_cast<std::int64_t>(stub_rva) + 10 + rel;
+            if (target <= 0 || target >= static_cast<std::int64_t>(pe.size_of_image)) {
+                continue;
+            }
+            const std::uint32_t target_rva = static_cast<std::uint32_t>(target);
+            const PeSection* target_section = pe.section_for_rva(target_rva);
+            if (target_section == nullptr || !target_section->executable || target_section == &section) {
+                continue;
+            }
+            SectionTransition transition;
+            transition.stub_rva = static_cast<std::uint32_t>(stub_rva);
+            transition.target_rva = target_rva;
+            transition.imm32 = imm32;
+            transition.opcode = tail;
+            transition.stub_section = section.name;
+            transition.target_section = target_section->name;
+            transitions.push_back(std::move(transition));
+            i += 9;
+        }
+    }
+    std::sort(transitions.begin(), transitions.end(), [](const SectionTransition& a, const SectionTransition& b) {
+        return a.stub_rva < b.stub_rva;
+    });
+    if (diagnostic != nullptr) {
+        diagnostic->clear();
+    }
+    return transitions;
+}
+
 }  // namespace mcvmp

@@ -23,6 +23,21 @@ struct VmEntryPoint {
 
 std::vector<VmEntryPoint> scan_vm_entries(const PeImage& pe, std::string* diagnostic = nullptr);
 
+// Кандидаты переходов в стиле реального VMProtect 3.x: `push imm32; call/jmp rel32`
+// из одной исполняемой секции в другую (imm32 при этом не обязан быть RVA байткода —
+// у VMProtect это зашифрованный/относительный идентификатор). Полезно для разметки
+// виртуализированных стабов в распакованных образах.
+struct SectionTransition {
+    std::uint32_t stub_rva = 0;
+    std::uint32_t target_rva = 0;
+    std::uint32_t imm32 = 0;
+    std::uint8_t opcode = 0;  // 0xE8 call / 0xE9 jmp
+    std::string stub_section;
+    std::string target_section;
+};
+
+std::vector<SectionTransition> scan_vmp_transitions(const PeImage& pe, std::string* diagnostic = nullptr);
+
 // Профиль VM, восстановленный эмуляцией vm_entry: роли регистров, раскладка
 // контекста (слот -> исходный GPR) и таблица обработчиков.
 struct VmProfile {

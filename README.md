@@ -108,6 +108,9 @@ ctest --test-dir build -C Release --output-on-failure
 
 # статически распаковать VMProtect packed-образ
 .\build\mcvmp.exe unpack protection.dll protection.unpacked.dll
+
+# кандидаты VMProtect-стабов в распакованном образе
+.\build\mcvmp.exe transitions protection.unpacked.dll
 ```
 
 Пример вывода для ветвящегося входа с join-вершиной (`--seed 1 --entry 1`):
@@ -185,6 +188,20 @@ L3:  // VIP 0x14000546D
 (SHA-256 всех трёх образов идентичны). Распакованные копии лежат вне репозитория, в
 `..\vmp-samples\unpacked\`.
 
+`mcvmp transitions` ищет в распакованных образах кандидатов виртуализированных стабов
+VMProtect 3.x — `push imm32; call/jmp rel32` из одной исполняемой секции в другую
+(у реального VMProtect `imm32` — не RVA байткода, а зашифрованный/относительный
+идентификатор). На трёх распакованных DLL найдено:
+
+| Образ | Кандидатов | Примеры |
+| --- | ---: | --- |
+| `AntiAutistLeak.unpacked.dll` | 18 | `.text` RVA `0x833C`: `push 0x6CB16880; call -> .6OU 0x2C2F60`; ещё 6 из `.text` → `.6OU`, остальные `.hnd`/`.6OU` ↔ `.text`/`.6OU` |
+| `stark_crypto.unpacked.dll` | 3 | `lllillli` RVA `0x6175`: `push 0xA907FEA1; call -> iillliil 0x44988A`; ещё 2 `jmp`-перехода между runtime-секциями |
+| `protection.unpacked.dll` | 1 | `.text` RVA `0x7D994`: `push 0x50FFF83F; call -> .Hm\| 0x4029C4` |
+
+Это разметка кандидатов для следующего слоя — анализа реального VM-входа/диспетчера;
+сам профиль VM и лифтинг пока работают на фикстурах.
+
 ## Использование как библиотеки
 
 ```cpp
@@ -214,8 +231,8 @@ std::string pseudo_c = mcvmp::lift_to_pseudocode(lifted, profile);
   div/idiv (включая 128/64), lahf/sahf, xchg, cmpxchg, xadd, movzx/movsx, cmov/setcc,
   bt, bswap, push/pop, pushfq/popfq, call/ret/jcc/jmp, косвенный `jmp [mem]`/`jmp reg`
   с метаданными диспетчера, журнал обращений к памяти, копируемое состояние.
-- `src/vmp_scan.cpp`, `src/vmp_profile.cpp`, `src/vmp_classify.cpp`, `src/vmp_lift.cpp`,
-  `src/vmp_pseudo.cpp`.
+- `src/vmp_scan.cpp` (включая `scan_vmp_transitions`), `src/vmp_profile.cpp`,
+  `src/vmp_classify.cpp`, `src/vmp_lift.cpp`, `src/vmp_pseudo.cpp`.
 - `src/lzma1.cpp` — компактный декодер сырого LZMA1 (range coder, литералы, совпадения,
   rep-совпадения, end-of-stream маркер) для распаковки VMProtect.
 - `src/vmp_unpack.cpp` — детект VMProtect (`.fptable`, packed-layout 3.10+), поиск
@@ -242,8 +259,9 @@ std::string pseudo_c = mcvmp::lift_to_pseudocode(lifted, profile);
   Jcc-форк, Jmp, vDiv64/vIdiv64/vShld64/vShrd64, join-граф с vSetKey64) → проверки
   псевдо-C (выражения, ветвления, метки, KEY, return).
 - `pe_scan` — ошибки PE-парсера (мусор, обрезанные файлы, PE32), мутации сканера
-  (`jmp`-вариант, нулевой RVA, цель вне образа, плохой пролог) и отсутствие ложных
-  срабатываний на собственном исполняемом файле.
+  (`jmp`-вариант, нулевой RVA, цель вне образа, плохой пролог), поиск межсекционных
+  переходов `push imm32; call/jmp` (и игнорирование внутрисекционных) и отсутствие
+  ложных срабатываний на собственном исполняемом файле.
 - `unpack` — эталонный вектор LZMA1 (совпадение побайтово, обрезанный поток,
   некорректные props), синтетический packed PE (три virtual-only секции + `.vmp0` с
   props, таблицей и потоком): детект, распаковка, проверка содержимого секций,

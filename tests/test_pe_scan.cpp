@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -28,6 +29,68 @@ void put32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t v
     for (int i = 0; i < 4; ++i) {
         bytes[offset + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(value >> (8 * i));
     }
+}
+
+void put16(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint16_t value) {
+    bytes[offset] = static_cast<std::uint8_t>(value);
+    bytes[offset + 1] = static_cast<std::uint8_t>(value >> 8);
+}
+
+void put64(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint64_t value) {
+    for (int i = 0; i < 8; ++i) {
+        bytes[offset + static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(value >> (8 * i));
+    }
+}
+
+void write_section(std::vector<std::uint8_t>& b, std::size_t off, const char* name, std::uint32_t vsize,
+                   std::uint32_t va, std::uint32_t raw_size, std::uint32_t raw_ptr, std::uint32_t chars) {
+    std::memcpy(b.data() + off, name, std::strlen(name) > 8 ? 8 : std::strlen(name));
+    put32(b, off + 8, vsize);
+    put32(b, off + 12, va);
+    put32(b, off + 16, raw_size);
+    put32(b, off + 20, raw_ptr);
+    put32(b, off + 36, chars);
+}
+
+// Минимальный PE с двумя исполняемыми секциями для проверки scan_vmp_transitions.
+std::vector<std::uint8_t> build_two_code_sections_pe() {
+    std::vector<std::uint8_t> file(0x400 + 0x200 + 0x200, 0);
+    file[0] = 'M';
+    file[1] = 'Z';
+    put32(file, 0x3C, 0x80);
+    std::memcpy(file.data() + 0x80, "PE\0\0", 4);
+    const std::size_t coff = 0x84;
+    put16(file, coff + 0, 0x8664);
+    put16(file, coff + 2, 2);
+    put16(file, coff + 16, 0xF0);
+    put16(file, coff + 18, 0x0022);
+    const std::size_t opt = coff + 20;
+    put16(file, opt + 0, 0x20B);
+    put32(file, opt + 16, 0x1010);
+    put32(file, opt + 20, 0x1000);
+    put64(file, opt + 24, 0x140000000ull);
+    put32(file, opt + 32, 0x1000);
+    put32(file, opt + 36, 0x200);
+    put32(file, opt + 56, 0x3000);
+    put32(file, opt + 60, 0x400);
+    put32(file, opt + 108, 16);
+    const std::size_t sec = opt + 0xF0;
+    write_section(file, sec + 0, ".text", 0x200, 0x1000, 0x200, 0x400, 0x60000020);
+    write_section(file, sec + 40, ".code2", 0x200, 0x2000, 0x200, 0x600, 0x60000020);
+
+    // .text+0x10: push 0x12345678; call .code2+0x10 (RVA 0x2010).
+    const std::size_t p = 0x400 + 0x10;
+    file[p] = 0x68;
+    put32(file, p + 1, 0x12345678);
+    file[p + 5] = 0xE8;
+    put32(file, p + 6, static_cast<std::uint32_t>(0x2010 - (0x1010 + 10)));
+    // .text+0x40: push 0x11111111; jmp .text+0x80 — внутри той же секции, не переход.
+    const std::size_t q = 0x400 + 0x40;
+    file[q] = 0x68;
+    put32(file, q + 1, 0x11111111);
+    file[q + 5] = 0xE9;
+    put32(file, q + 6, static_cast<std::uint32_t>(0x1080 - (0x1040 + 10)));
+    return file;
 }
 
 }  // namespace
@@ -122,6 +185,24 @@ int main(int argc, char** argv) {
         PeImage pe_bad_prologue;
         pe_bad_prologue.parse(bad_prologue, &error);
         expect(scan_vm_entries(pe_bad_prologue).empty(), "вход с неподходящим прологом vm_entry отброшен");
+    }
+
+    // --- Кандидаты VMProtect-переходов (push imm32; call/jmp в другую секцию) ---
+    {
+        const std::vector<std::uint8_t> bytes = build_two_code_sections_pe();
+        PeImage pe;
+        std::string error;
+        expect(pe.parse(bytes, &error), "двухсекционный PE разобран");
+        const std::vector<SectionTransition> transitions = scan_vmp_transitions(pe, &error);
+        expect(transitions.size() == 1, "найден ровно один межсекционный кандидат");
+        if (transitions.size() == 1) {
+            const SectionTransition& t = transitions[0];
+            expect(t.stub_rva == 0x1010 && t.target_rva == 0x2010 && t.imm32 == 0x12345678u && t.opcode == 0xE8,
+                   "поля перехода: stub/imm/target/opcode");
+            expect(t.stub_section == ".text" && t.target_section == ".code2", "имена секций перехода");
+        }
+        const std::vector<SectionTransition> repeated = scan_vmp_transitions(pe);
+        expect(repeated.size() == 1, "переход внутри одной секции игнорируется");
     }
 
     // --- Ложные срабатывания на обычном PE без VM ---
