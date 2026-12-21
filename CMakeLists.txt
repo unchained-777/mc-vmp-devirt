@@ -31,6 +31,7 @@ add_library(mcvmp STATIC
     src/vmp_pseudo.cpp
     src/lzma1.cpp
     src/vmp_unpack.cpp
+    src/vmp_probe.cpp
 )
 target_include_directories(mcvmp PUBLIC include)
 mcvmp_enable_warnings(mcvmp)

@@ -47,6 +47,44 @@ double section_entropy(const PeImage& pe, const PeSection& section);
 // (у оригинального .text энтропия обычно 6.0–6.8, у runtime-секций VMProtect — 6.9–7.9).
 bool is_runtime_section_candidate(const PeImage& pe, const PeSection& section);
 
+// Эмуляционный пробник стаба: запускает код с RVA в синтетическом окружении
+// (все GPR = 0, RFLAGS = 0x202, RSP = 0x10000000, образ загружен по ImageBase,
+// память разреженная и нулевая). Цепочки ret внутри исполняемых секций образа
+// продолжаются — VMProtect использует ret как вычисляемый переход; остановка
+// происходит на косвенном jmp, переходе вне исполняемых секций, лимите шагов
+// или ошибке эмулятора. Это диагностика кандидатов, а не запуск в Windows.
+enum class StubProbeOutcome {
+    Dispatch,      // косвенный jmp в исполняемую секцию образа
+    WildTransfer,  // ret/косвенный jmp вне исполняемых секций образа
+    Limit,         // исчерпан лимит шагов
+    Unsupported,   // неподдерживаемая инструкция
+    Error          // прочие ошибки эмулятора (MemoryError/DivError/Halt/None)
+};
+
+struct StubProbeResult {
+    bool ran = false;
+    StubProbeOutcome outcome = StubProbeOutcome::Error;
+    EmuStop::Reason stop_reason = EmuStop::Reason::None;
+    std::uint64_t steps = 0;       // всего исполнено инструкций
+    int chained_rets = 0;          // сколько ret-переходов продолжено внутри образа
+    std::uint64_t target = 0;      // цель последнего ret/косвенного jmp
+    std::uint32_t target_rva = 0;  // RVA цели, если она в образе
+    bool target_in_image = false;
+    bool target_executable = false;
+    std::string target_section;
+    Registers final_regs;  // состояние регистров на момент остановки
+    std::string message;
+};
+
+StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint64_t max_steps = 100000);
+
+struct TransitionProbe {
+    SectionTransition transition;
+    StubProbeResult probe;
+};
+
+std::vector<TransitionProbe> probe_transitions(const PeImage& pe, std::uint64_t max_steps = 100000);
+
 // Профиль VM, восстановленный эмуляцией vm_entry: роли регистров, раскладка
 // контекста (слот -> исходный GPR) и таблица обработчиков.
 struct VmProfile {

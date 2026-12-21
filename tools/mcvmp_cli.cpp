@@ -33,6 +33,12 @@ void print_usage() {
         "      кандидаты VMProtect-стабов: push imm32; call/jmp в другую исполняемую секцию\n"
         "  mcvmp sections <file>\n"
         "      карта секций: флаги, энтропия, original/runtime-кандидат, virtual-only\n"
+        "  mcvmp probe <file> <rva> [--steps N]\n"
+        "      эмуляционный пробник кода с RVA в синтетическом окружении (GPR=0,\n"
+        "      стек 0x10000000); ret внутри исполняемых секций образа продолжаются\n"
+        "  mcvmp stubs <file> [--steps N]\n"
+        "      пробник всех кандидатов transitions: dispatch / wild-transfer / limit /\n"
+        "      unsupported / error\n"
         "  mcvmp gen-fixture <out.exe> [--seed N]\n"
         "      сгенерировать синтетический защищённый PE для демонстрации\n");
 }
@@ -253,6 +259,161 @@ int cmd_transitions(const std::string& path) {
     return 0;
 }
 
+const char* probe_outcome_label(StubProbeOutcome outcome) {
+    switch (outcome) {
+        case StubProbeOutcome::Dispatch:
+            return "dispatch";
+        case StubProbeOutcome::WildTransfer:
+            return "wild-transfer";
+        case StubProbeOutcome::Limit:
+            return "limit";
+        case StubProbeOutcome::Unsupported:
+            return "unsupported";
+        case StubProbeOutcome::Error:
+            return "error";
+    }
+    return "?";
+}
+
+const char* emu_reason_label(EmuStop::Reason reason) {
+    switch (reason) {
+        case EmuStop::Reason::None:
+            return "none";
+        case EmuStop::Reason::IndirectJmp:
+            return "indirect-jmp";
+        case EmuStop::Reason::Ret:
+            return "ret";
+        case EmuStop::Reason::Limit:
+            return "limit";
+        case EmuStop::Reason::Halt:
+            return "halt";
+        case EmuStop::Reason::Unsupported:
+            return "unsupported";
+        case EmuStop::Reason::MemoryError:
+            return "memory-error";
+        case EmuStop::Reason::DivError:
+            return "div-error";
+    }
+    return "?";
+}
+
+int cmd_probe(const std::string& path, std::uint32_t rva, std::uint64_t max_steps) {
+    PeImage pe;
+    std::string error;
+    if (!pe.parse_file(path, &error)) {
+        std::printf("ошибка: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("probe %s: старт RVA 0x%X (VA 0x%llX), ImageBase 0x%llX, лимит %llu шагов\n", path.c_str(), rva,
+                static_cast<unsigned long long>(pe.image_base + rva),
+                static_cast<unsigned long long>(pe.image_base), static_cast<unsigned long long>(max_steps));
+    const StubProbeResult r = probe_stub(pe, rva, max_steps);
+    if (!r.ran) {
+        std::printf("  не запущен: %s\n", r.message.c_str());
+        return 1;
+    }
+    std::printf("  итог: %s (причина остановки: %s)\n", probe_outcome_label(r.outcome),
+                emu_reason_label(r.stop_reason));
+    std::printf("  шагов: %llu, продолжено ret внутри исполняемых секций: %d\n",
+                static_cast<unsigned long long>(r.steps), r.chained_rets);
+    if (r.stop_reason == EmuStop::Reason::Ret || r.stop_reason == EmuStop::Reason::IndirectJmp) {
+        const char* kind = r.stop_reason == EmuStop::Reason::Ret ? "ret" : "indirect jmp";
+        if (r.target_in_image) {
+            std::printf("  %s -> VA 0x%llX (RVA 0x%X, секция %s, %s)\n", kind,
+                        static_cast<unsigned long long>(r.target), r.target_rva, r.target_section.c_str(),
+                        r.target_executable ? "исполняемая" : "не исполняемая");
+        } else {
+            std::printf("  %s -> VA 0x%llX (вне образа)\n", kind, static_cast<unsigned long long>(r.target));
+        }
+    } else {
+        std::uint32_t stop_rva = 0;
+        if (pe.va_to_rva(r.final_regs.rip, stop_rva)) {
+            std::printf("  RIP: RVA 0x%X (VA 0x%llX)\n", stop_rva,
+                        static_cast<unsigned long long>(r.final_regs.rip));
+        } else {
+            std::printf("  RIP: VA 0x%llX\n", static_cast<unsigned long long>(r.final_regs.rip));
+        }
+        if (!r.message.empty()) {
+            std::printf("  детали: %s\n", r.message.c_str());
+        }
+    }
+    return 0;
+}
+
+int cmd_stubs(const std::string& path, std::uint64_t max_steps) {
+    PeImage pe;
+    std::string error;
+    if (!pe.parse_file(path, &error)) {
+        std::printf("ошибка: %s\n", error.c_str());
+        return 1;
+    }
+    const std::vector<TransitionProbe> reports = probe_transitions(pe, max_steps);
+    std::size_t stub_candidates = 0;
+    for (const TransitionProbe& report : reports) {
+        if (!report.transition.stub_runtime && report.transition.target_runtime) {
+            ++stub_candidates;
+        }
+    }
+    std::printf("%s\n", path.c_str());
+    std::printf("кандидатов transitions: %zu (original -> runtime: %zu), лимит %llu шагов\n", reports.size(),
+                stub_candidates, static_cast<unsigned long long>(max_steps));
+
+    std::size_t dispatch = 0, wild = 0, limit = 0, unsupported = 0, errors = 0, not_run = 0;
+    std::size_t dispatch_candidates = 0;
+    for (std::size_t i = 0; i < reports.size(); ++i) {
+        const SectionTransition& t = reports[i].transition;
+        const StubProbeResult& r = reports[i].probe;
+        const bool candidate = !t.stub_runtime && t.target_runtime;
+        std::printf("  [%2zu] %s 0x%X -> %s 0x%X [%s -> %s]  %s, шагов %llu, ret+%d", i, t.stub_section.c_str(),
+                    t.stub_rva, t.target_section.c_str(), t.target_rva, t.stub_runtime ? "runtime" : "original",
+                    t.target_runtime ? "runtime" : "original", r.ran ? probe_outcome_label(r.outcome) : "not-run",
+                    static_cast<unsigned long long>(r.steps), r.chained_rets);
+        if (!r.ran) {
+            ++not_run;
+            std::printf("; %s\n", r.message.c_str());
+            continue;
+        }
+        switch (r.outcome) {
+            case StubProbeOutcome::Dispatch:
+                ++dispatch;
+                if (candidate) {
+                    ++dispatch_candidates;
+                }
+                break;
+            case StubProbeOutcome::WildTransfer:
+                ++wild;
+                break;
+            case StubProbeOutcome::Limit:
+                ++limit;
+                break;
+            case StubProbeOutcome::Unsupported:
+                ++unsupported;
+                break;
+            case StubProbeOutcome::Error:
+                ++errors;
+                break;
+        }
+        if (r.stop_reason == EmuStop::Reason::Ret || r.stop_reason == EmuStop::Reason::IndirectJmp) {
+            const char* kind = r.stop_reason == EmuStop::Reason::Ret ? "ret" : "indirect jmp";
+            if (r.target_in_image) {
+                std::printf("; %s -> %s 0x%X%s", kind, r.target_section.c_str(), r.target_rva,
+                            r.target_executable ? "" : " (не exec)");
+            } else {
+                std::printf("; %s -> VA 0x%llX (вне образа)", kind, static_cast<unsigned long long>(r.target));
+            }
+        }
+        std::printf("\n");
+        if ((r.outcome == StubProbeOutcome::Unsupported || r.outcome == StubProbeOutcome::Error) &&
+            !r.message.empty()) {
+            std::printf("       %s\n", r.message.c_str());
+        }
+    }
+    std::printf("итог: dispatch=%zu, wild-transfer=%zu, limit=%zu, unsupported=%zu, error=%zu, not-run=%zu\n",
+                dispatch, wild, limit, unsupported, errors, not_run);
+    std::printf("dispatch среди original -> runtime: %zu из %zu\n", dispatch_candidates, stub_candidates);
+    return 0;
+}
+
 int cmd_gen_fixture(const std::string& path, std::uint64_t seed) {
     const FixtureImage fixture = generate_fixture(seed);
     std::ofstream out(path, std::ios::binary);
@@ -342,6 +503,49 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_sections(argv[2]);
+    }
+    if (command == "probe") {
+        if (argc < 4) {
+            print_usage();
+            return 2;
+        }
+        std::uint64_t rva = 0;
+        std::uint64_t steps = 100000;
+        if (!parse_u64(argv[3], rva) || rva > 0xFFFFFFFFull) {
+            std::printf("ошибка: некорректный RVA\n");
+            return 2;
+        }
+        for (int i = 4; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
+                if (!parse_u64(argv[++i], steps) || steps == 0 || steps > 5000000) {
+                    std::printf("ошибка: некорректное значение --steps\n");
+                    return 2;
+                }
+            } else {
+                print_usage();
+                return 2;
+            }
+        }
+        return cmd_probe(argv[2], static_cast<std::uint32_t>(rva), steps);
+    }
+    if (command == "stubs") {
+        if (argc < 3) {
+            print_usage();
+            return 2;
+        }
+        std::uint64_t steps = 100000;
+        for (int i = 3; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) {
+                if (!parse_u64(argv[++i], steps) || steps == 0 || steps > 5000000) {
+                    std::printf("ошибка: некорректное значение --steps\n");
+                    return 2;
+                }
+            } else {
+                print_usage();
+                return 2;
+            }
+        }
+        return cmd_stubs(argv[2], steps);
     }
     if (command == "gen-fixture") {
         if (argc < 3) {

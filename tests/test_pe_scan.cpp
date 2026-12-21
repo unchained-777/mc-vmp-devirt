@@ -110,6 +110,46 @@ std::vector<std::uint8_t> build_two_code_sections_pe() {
     return file;
 }
 
+// Минимальный PE для эмуляционного пробника: .text (0x1000) и .code2 (0x2000).
+std::vector<std::uint8_t> build_probe_pe() {
+    std::vector<std::uint8_t> file(0x400 + 0x200 + 0x200, 0);
+    file[0] = 'M';
+    file[1] = 'Z';
+    put32(file, 0x3C, 0x80);
+    std::memcpy(file.data() + 0x80, "PE\0\0", 4);
+    const std::size_t coff = 0x84;
+    put16(file, coff + 0, 0x8664);
+    put16(file, coff + 2, 2);
+    put16(file, coff + 16, 0xF0);
+    put16(file, coff + 18, 0x0022);
+    const std::size_t opt = coff + 20;
+    put16(file, opt + 0, 0x20B);
+    put32(file, opt + 16, 0x1000);
+    put32(file, opt + 20, 0x1000);
+    put64(file, opt + 24, 0x140000000ull);
+    put32(file, opt + 32, 0x1000);
+    put32(file, opt + 36, 0x200);
+    put32(file, opt + 56, 0x3000);
+    put32(file, opt + 60, 0x400);
+    put32(file, opt + 108, 16);
+    const std::size_t sec = opt + 0xF0;
+    write_section(file, sec + 0, ".text", 0x200, 0x1000, 0x200, 0x400, 0x60000020);
+    write_section(file, sec + 40, ".code2", 0x200, 0x2000, 0x200, 0x600, 0x60000020);
+
+    auto put = [&](std::uint32_t rva, const std::vector<std::uint8_t>& bytes) {
+        const std::size_t off = (rva < 0x2000) ? (0x400 + (rva - 0x1000)) : (0x600 + (rva - 0x2000));
+        std::memcpy(file.data() + off, bytes.data(), bytes.size());
+    };
+    put(0x1010, {0xC3});  // ret -> 0
+    put(0x1020, {0x48, 0xB8, 0x10, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x50, 0xC3});  // movabs rax, 0x140002010; push rax; ret
+    put(0x1030, {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xFF, 0xE0});  // movabs rax; jmp rax
+    put(0x1050, {0x0F, 0x28, 0xC1});  // movaps xmm0, xmm1 (не поддерживается)
+    put(0x1060, {0xEB, 0xFE});        // jmp $
+    put(0x2010, {0x48, 0xB8, 0x18, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xE0});  // movabs rax, 0x140002018; jmp rax
+    put(0x2020, {0xCC});
+    return file;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -229,6 +269,70 @@ int main(int argc, char** argv) {
         }
         const std::vector<SectionTransition> repeated = scan_vmp_transitions(pe);
         expect(repeated.size() == 2, "переход внутри одной секции игнорируется");
+    }
+
+    // --- Эмуляционный пробник стабов (probe_stub / probe_transitions) ---
+    {
+        PeImage pe;
+        std::string error;
+        const std::vector<std::uint8_t> probe_bytes = build_probe_pe();
+        expect(pe.parse(probe_bytes, &error), "PE для пробника разобран");
+
+        StubProbeResult r = probe_stub(pe, 0x1010, 1000);
+        expect(r.ran && r.outcome == StubProbeOutcome::WildTransfer && r.stop_reason == EmuStop::Reason::Ret &&
+                   r.steps == 1 && r.chained_rets == 0 && r.target == 0 && !r.target_in_image,
+               "probe: ret в 0 -> wild-transfer за 1 шаг");
+
+        r = probe_stub(pe, 0x1020, 1000);
+        expect(r.ran && r.outcome == StubProbeOutcome::Dispatch && r.stop_reason == EmuStop::Reason::IndirectJmp &&
+                   r.chained_rets == 1 && r.steps == 5 && r.target_in_image && r.target_executable &&
+                   r.target_rva == 0x2018 && r.target_section == ".code2",
+               "probe: ret-цепочка внутри образа продолжается до косвенного jmp (dispatch)");
+
+        r = probe_stub(pe, 0x1030, 1000);
+        expect(r.ran && r.outcome == StubProbeOutcome::WildTransfer &&
+                   r.stop_reason == EmuStop::Reason::IndirectJmp && r.steps == 2 &&
+                   r.target == 0x1122334455667788ull && !r.target_in_image && r.chained_rets == 0,
+               "probe: косвенный jmp за пределы образа -> wild-transfer");
+
+        r = probe_stub(pe, 0x1050, 1000);
+        expect(r.ran && r.outcome == StubProbeOutcome::Unsupported &&
+                   r.stop_reason == EmuStop::Reason::Unsupported && r.steps == 1,
+               "probe: SSE-инструкция -> unsupported");
+
+        r = probe_stub(pe, 0x1060, 25);
+        expect(r.ran && r.outcome == StubProbeOutcome::Limit && r.stop_reason == EmuStop::Reason::Limit &&
+                   r.steps == 25,
+               "probe: jmp $ упирается в лимит шагов");
+
+        r = probe_stub(pe, 0x3000, 1000);
+        expect(!r.ran && !r.message.empty(), "probe: неисполняемый RVA не запускается");
+
+        const std::vector<std::uint8_t> trans_bytes = build_two_code_sections_pe();
+        PeImage pe2;
+        expect(pe2.parse(trans_bytes, &error), "PE с переходами разобран (probe_transitions)");
+        const std::vector<TransitionProbe> reports = probe_transitions(pe2, 40);
+        expect(reports.size() == 2 && reports[0].transition.stub_rva == 0x1010 && reports[0].probe.ran &&
+                   reports[0].probe.steps > 0 && reports[0].probe.steps <= 40,
+               "probe_transitions: прогоняет кандидатов с лимитом шагов");
+    }
+
+    // --- Пробник на фикстуре: стаб -> vm_entry -> диспатчер ---
+    {
+        const FixtureImage fixture = generate_fixture(3);
+        PeImage pe;
+        std::string error;
+        expect(pe.parse(fixture.file, &error), "фикстура seed 3 разобрана (пробник)");
+        const std::vector<VmEntryPoint> entries = scan_vm_entries(pe);
+        expect(entries.size() == 2, "пробник: два входа фикстуры");
+        if (!entries.empty()) {
+            const std::uint32_t stub_rva = static_cast<std::uint32_t>(entries[0].stub_va - pe.image_base);
+            const StubProbeResult r = probe_stub(pe, stub_rva, 20000);
+            expect(r.ran && r.outcome == StubProbeOutcome::Dispatch && r.target_in_image && r.target_executable &&
+                       r.target_section == ".text" && r.target_rva != 0 &&
+                       r.stop_reason == EmuStop::Reason::IndirectJmp,
+                   "пробник: стаб фикстуры доходит до диспатчера (indirect jmp в .text)");
+        }
     }
 
     // --- Ложные срабатывания на обычном PE без VM ---
