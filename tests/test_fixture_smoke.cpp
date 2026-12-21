@@ -1,147 +1,238 @@
 #include "vmp_fixture.h"
 
 #include <cstdio>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
 
 #include "mcvmp/pe_image.h"
 #include "mcvmp/vmp_devirt.h"
 #include "mcvmp/x64_emu.h"
 
+namespace {
+
+using namespace mcvmp;
+
+int g_failures = 0;
+
+void fail(std::uint64_t seed, const std::string& message) {
+    std::printf("[FAIL] seed %llu: %s\n", static_cast<unsigned long long>(seed), message.c_str());
+    ++g_failures;
+}
+
+void check_lift(std::uint64_t seed, const FixtureEntryTruth& truth, const LiftedEntry& lifted) {
+    std::map<std::uint64_t, FixtureTruthOp> truth_by_vip;
+    for (const FixtureTruthOp& op : truth.ops) {
+        truth_by_vip[op.vip] = op;
+    }
+    std::map<std::uint64_t, FixtureTruthBlock> blocks_by_vip;
+    for (const FixtureTruthBlock& block : truth.blocks) {
+        blocks_by_vip[block.start_vip] = block;
+    }
+
+    if (lifted.blocks.size() != truth.blocks.size()) {
+        fail(seed, "число блоков " + std::to_string(lifted.blocks.size()) + " != " + std::to_string(truth.blocks.size()));
+    }
+    if (lifted.instruction_count != static_cast<int>(truth.ops.size())) {
+        fail(seed, "число инструкций " + std::to_string(lifted.instruction_count) + " != " +
+                       std::to_string(truth.ops.size()));
+    }
+
+    std::set<std::uint64_t> seen;
+    std::set<std::uint64_t> seen_blocks;
+    for (const LiftedBlock& block : lifted.blocks) {
+        const auto truth_block_it = blocks_by_vip.find(block.start_vip);
+        if (truth_block_it == blocks_by_vip.end()) {
+            fail(seed, "неизвестное начало блока");
+            continue;
+        }
+        if (!seen_blocks.insert(block.start_vip).second) {
+            fail(seed, "блок продублирован");
+        }
+        if (block.instructions.empty()) {
+            fail(seed, "пустой блок");
+            continue;
+        }
+        for (const LiftedInstruction& insn : block.instructions) {
+            const auto it = truth_by_vip.find(insn.vip);
+            if (it == truth_by_vip.end()) {
+                fail(seed, "лишняя инструкция по VIP 0x" + std::to_string(insn.vip));
+                continue;
+            }
+            if (!seen.insert(insn.vip).second) {
+                fail(seed, "инструкция продублирована по VIP");
+            }
+            const FixtureTruthOp& want = it->second;
+            if (insn.op != want.op) {
+                fail(seed, std::string("VIP 0x") + std::to_string(insn.vip) + ": op " + vm_op_name(insn.op) + " != " +
+                               vm_op_name(want.op));
+                continue;
+            }
+            switch (want.op) {
+                case VmOp::PushReg64:
+                case VmOp::PushReg32:
+                case VmOp::PopReg64:
+                case VmOp::PopReg32:
+                    if (insn.slot != want.slot) {
+                        fail(seed, "слот не совпал по VIP 0x" + std::to_string(insn.vip));
+                    }
+                    break;
+                case VmOp::PushImm64:
+                case VmOp::PushImm32:
+                    if (insn.imm != want.imm) {
+                        fail(seed, "imm не совпал по VIP 0x" + std::to_string(insn.vip));
+                    }
+                    break;
+                case VmOp::Jcc:
+                    if (insn.cond != want.cond) {
+                        fail(seed, "условие Jcc не совпало");
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        const LiftedInstruction& term = block.instructions.back();
+        const FixtureTruthBlock& want_block = truth_block_it->second;
+        if (term.op != want_block.terminator) {
+            fail(seed, "терминатор блока не совпал");
+        }
+        if (term.op == VmOp::Jmp && term.target != want_block.target) {
+            fail(seed, "цель Jmp не совпала");
+        }
+        if (term.op == VmOp::Jcc) {
+            if (term.target != want_block.target || term.fallthrough != want_block.fallthrough) {
+                fail(seed, "цель/fallthrough Jcc не совпали");
+            }
+        }
+    }
+    if (seen.size() != truth_by_vip.size()) {
+        fail(seed, "покрыто " + std::to_string(seen.size()) + " инструкций из " + std::to_string(truth_by_vip.size()));
+    }
+}
+
+}  // namespace
+
 int main() {
-    using namespace mcvmp;
-    int failures = 0;
     for (std::uint64_t seed = 1; seed <= 20; ++seed) {
         const FixtureImage fixture = generate_fixture(seed);
         PeImage pe;
         std::string error;
         if (!pe.parse(fixture.file, &error)) {
-            std::printf("[FAIL] seed %llu: PE не разобран: %s\n", static_cast<unsigned long long>(seed), error.c_str());
-            ++failures;
+            fail(seed, "PE не разобран: " + error);
             continue;
         }
         if (pe.image_base != fixture.image_base) {
-            std::printf("[FAIL] seed %llu: ImageBase\n", static_cast<unsigned long long>(seed));
-            ++failures;
+            fail(seed, "ImageBase");
         }
         const std::vector<VmEntryPoint> entries = scan_vm_entries(pe);
         if (entries.size() != fixture.entries.size()) {
-            std::printf("[FAIL] seed %llu: найдено входов %zu, ожидалось %zu\n", static_cast<unsigned long long>(seed),
-                        entries.size(), fixture.entries.size());
-            ++failures;
-        } else {
-            for (std::size_t i = 0; i < entries.size(); ++i) {
-                if (entries[i].stub_va != fixture.entries[i].stub_va ||
-                    entries[i].vm_entry_va != fixture.entries[i].vm_entry_va ||
-                    entries[i].bytecode_rva != fixture.entries[i].bytecode_rva) {
-                    std::printf("[FAIL] seed %llu: вход %zu не совпал\n", static_cast<unsigned long long>(seed), i);
-                    ++failures;
-                }
+            fail(seed, "найдено входов " + std::to_string(entries.size()) + ", ожидалось " +
+                           std::to_string(fixture.entries.size()));
+            continue;
+        }
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].stub_va != fixture.entries[i].stub_va ||
+                entries[i].vm_entry_va != fixture.entries[i].vm_entry_va ||
+                entries[i].bytecode_rva != fixture.entries[i].bytecode_rva) {
+                fail(seed, "параметры VM-входа " + std::to_string(i) + " не совпали");
             }
         }
-        // Таблица обработчиков читается из образа и совпадает с истиной.
         const std::uint8_t* table_ptr = pe.va_ptr(fixture.table_va, 64 * 8);
         if (table_ptr == nullptr) {
-            std::printf("[FAIL] seed %llu: таблица не найдена в образе\n", static_cast<unsigned long long>(seed));
-            ++failures;
-        } else {
-            for (int i = 0; i < 64; ++i) {
-                std::uint64_t va = 0;
-                for (int b = 0; b < 8; ++b) {
-                    va |= static_cast<std::uint64_t>(table_ptr[i * 8 + b]) << (8 * b);
-                }
-                if (va != fixture.handlers[static_cast<std::size_t>(i)].va) {
-                    std::printf("[FAIL] seed %llu: таблица[%d] = 0x%llX\n", static_cast<unsigned long long>(seed), i,
-                                static_cast<unsigned long long>(va));
-                    ++failures;
-                    break;
-                }
-            }
+            fail(seed, "таблица не найдена в образе");
+            continue;
         }
-        // Все обработчики лежат в исполняемой секции и начинаются с валидного кода.
-        for (const FixtureHandlerTruth& h : fixture.handlers) {
-            std::uint32_t rva = 0;
-            if (!pe.va_to_rva(h.va, rva) || !pe.is_executable_rva(rva)) {
-                std::printf("[FAIL] seed %llu: обработчик 0x%llX вне .text\n", static_cast<unsigned long long>(seed),
-                            static_cast<unsigned long long>(h.va));
-                ++failures;
+        for (int i = 0; i < 64; ++i) {
+            std::uint64_t va = 0;
+            for (int b = 0; b < 8; ++b) {
+                va |= static_cast<std::uint64_t>(table_ptr[i * 8 + b]) << (8 * b);
+            }
+            if (va != fixture.handlers[static_cast<std::size_t>(i)].va) {
+                fail(seed, "таблица[" + std::to_string(i) + "] не совпала");
                 break;
             }
         }
-        // Профиль VM восстанавливается эмуляцией vm_entry.
-        if (entries.size() == fixture.entries.size()) {
-            for (std::size_t i = 0; i < entries.size(); ++i) {
-                VmProfile profile;
-                std::string perr;
-                if (!discover_profile(pe, entries[i], profile, &perr)) {
-                    std::printf("[FAIL] seed %llu: discover_profile(%zu): %s\n", static_cast<unsigned long long>(seed), i,
-                                perr.c_str());
-                    ++failures;
-                    continue;
+        for (const FixtureHandlerTruth& h : fixture.handlers) {
+            std::uint32_t rva = 0;
+            if (!pe.va_to_rva(h.va, rva) || !pe.is_executable_rva(rva)) {
+                fail(seed, "обработчик вне .text");
+                break;
+            }
+        }
+
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            VmProfile profile;
+            std::string perr;
+            if (!discover_profile(pe, entries[i], profile, &perr)) {
+                fail(seed, "discover_profile(" + std::to_string(i) + "): " + perr);
+                continue;
+            }
+            if (profile.reg_vip != fixture.role_reg[0] || profile.reg_vsp != fixture.role_reg[1] ||
+                profile.reg_key != fixture.role_reg[2] || profile.reg_table != fixture.role_reg[3] ||
+                profile.reg_ctx != fixture.role_reg[4]) {
+                fail(seed, "роли регистров не совпали");
+            }
+            if (profile.flags_slot != fixture.flags_slot) {
+                fail(seed, "flags_slot");
+            }
+            for (int slot = 0; slot < 16; ++slot) {
+                if (profile.slot_to_reg[static_cast<std::size_t>(slot)] != fixture.slot_to_reg[slot]) {
+                    fail(seed, "slot_to_reg[" + std::to_string(slot) + "]");
+                    break;
                 }
-                if (profile.reg_vip != fixture.role_reg[0] || profile.reg_vsp != fixture.role_reg[1] ||
-                    profile.reg_key != fixture.role_reg[2] || profile.reg_table != fixture.role_reg[3] ||
-                    profile.reg_ctx != fixture.role_reg[4]) {
-                    std::printf("[FAIL] seed %llu: роли регистров не совпали\n", static_cast<unsigned long long>(seed));
-                    ++failures;
-                }
-                if (profile.flags_slot != fixture.flags_slot) {
-                    std::printf("[FAIL] seed %llu: flags_slot\n", static_cast<unsigned long long>(seed));
-                    ++failures;
-                }
-                for (int slot = 0; slot < 16; ++slot) {
-                    if (profile.slot_to_reg[static_cast<std::size_t>(slot)] != fixture.slot_to_reg[slot]) {
-                        std::printf("[FAIL] seed %llu: slot_to_reg[%d]\n", static_cast<unsigned long long>(seed), slot);
-                        ++failures;
+            }
+            if (profile.entry_regs.gpr[profile.reg_key] != fixture.entries[i].first_handler_key) {
+                fail(seed, "ключ на входе в первый обработчик");
+            }
+            if (profile.table_va != fixture.table_va || profile.bytecode_va != fixture.entries[i].bytecode_va) {
+                fail(seed, "table_va/bytecode_va");
+            }
+
+            ClassifiedTable classified;
+            std::string cerr;
+            if (!classify_table(pe, profile, classified, &cerr)) {
+                fail(seed, "classify_table: " + cerr);
+                continue;
+            }
+            if (i == 0) {
+                for (int idx = 0; idx < 64; ++idx) {
+                    const HandlerInfo& got = classified.handlers[static_cast<std::size_t>(idx)];
+                    const FixtureHandlerTruth& want = fixture.handlers[static_cast<std::size_t>(idx)];
+                    if (!got.valid || got.op != want.op || got.operand != want.operand ||
+                        (want.op == VmOp::Jcc && got.cond != want.cond)) {
+                        fail(seed, "handler[" + std::to_string(idx) + "] классифицирован неверно: " +
+                                       vm_op_name(got.op) + " вместо " + vm_op_name(want.op));
                         break;
                     }
                 }
-                if (profile.entry_regs.gpr[profile.reg_key] != fixture.entries[i].first_handler_key) {
-                    std::printf("[FAIL] seed %llu: ключ на входе в первый обработчик\n",
-                                static_cast<unsigned long long>(seed));
-                    ++failures;
+            }
+
+            LiftedEntry lifted;
+            std::string lerr;
+            if (!lift_entry(pe, entries[i], profile, classified, lifted, &lerr)) {
+                fail(seed, "lift_entry(" + std::to_string(i) + "): " + lerr);
+                continue;
+            }
+            check_lift(seed, fixture.entries[i], lifted);
+
+            if (seed == 1 && i == 0) {
+                std::ostringstream text;
+                print_lifted_entry(lifted, profile, text);
+                const std::string listing = text.str();
+                if (listing.find("vPushReg64") == std::string::npos ||
+                    listing.find("vVmExit") == std::string::npos) {
+                    fail(seed, "текстовый листинг не содержит ожидаемых инструкций");
                 }
-                if (profile.table_va != fixture.table_va || profile.bytecode_va != fixture.entries[i].bytecode_va) {
-                    std::printf("[FAIL] seed %llu: table_va/bytecode_va\n", static_cast<unsigned long long>(seed));
-                    ++failures;
-                }
-                if (i == 0) {
-                    ClassifiedTable classified;
-                    std::string cerr;
-                    if (!classify_table(pe, profile, classified, &cerr)) {
-                        std::printf("[FAIL] seed %llu: classify_table: %s\n", static_cast<unsigned long long>(seed),
-                                    cerr.c_str());
-                        ++failures;
-                    } else {
-                        for (int idx = 0; idx < 64; ++idx) {
-                            const HandlerInfo& got = classified.handlers[static_cast<std::size_t>(idx)];
-                            const FixtureHandlerTruth& want = fixture.handlers[static_cast<std::size_t>(idx)];
-                            if (!got.valid || got.op != want.op || got.operand != want.operand ||
-                                (want.op == VmOp::Jcc && got.cond != want.cond)) {
-                                std::printf("[FAIL] seed %llu: handler[%d] got %s/%s want %s/%s\n",
-                                            static_cast<unsigned long long>(seed), idx, vm_op_name(got.op),
-                                            got.op == VmOp::Jcc ? vm_cond_name(got.cond) : operand_kind_name(got.operand),
-                                            vm_op_name(want.op),
-                                            want.op == VmOp::Jcc ? vm_cond_name(want.cond) : operand_kind_name(want.operand));
-                                ++failures;
-                                break;
-                            }
-                        }
-                    }
-                }
+                std::printf("%s\n", listing.c_str());
             }
         }
-        if (seed == 1) {
-            std::printf("seed 1: файл %zu байт, входов %zu, байткод 0: %zu инструкций, байткод 1: %zu инструкций, "
-                        "roles: vip=%s vsp=%s key=%s table=%s ctx=%s\n",
-                        fixture.file.size(), entries.size(), fixture.entries[0].ops.size(), fixture.entries[1].ops.size(),
-                        kRegisterNames[fixture.role_reg[0]], kRegisterNames[fixture.role_reg[1]],
-                        kRegisterNames[fixture.role_reg[2]], kRegisterNames[fixture.role_reg[3]],
-                        kRegisterNames[fixture.role_reg[4]]);
-        }
     }
-    if (failures == 0) {
-        std::printf("fixture smoke tests passed\n");
+    if (g_failures == 0) {
+        std::printf("all devirt tests passed\n");
         return 0;
     }
-    std::printf("%d failure(s)\n", failures);
+    std::printf("%d failure(s)\n", g_failures);
     return 1;
 }
