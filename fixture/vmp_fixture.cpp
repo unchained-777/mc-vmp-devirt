@@ -542,7 +542,8 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
     const std::int32_t flags_off = static_cast<std::int32_t>(ctx.flags_slot * 8);
 
     std::vector<int> pool = ctx.scratch;
-    if (spec.op == VmOp::Shl64 || spec.op == VmOp::Shr64 || spec.op == VmOp::Shld64 || spec.op == VmOp::Shrd64) {
+    if (spec.op == VmOp::Shl64 || spec.op == VmOp::Shr64 || spec.op == VmOp::Shl32 || spec.op == VmOp::Shr32 ||
+        spec.op == VmOp::Shld64 || spec.op == VmOp::Shrd64) {
         // Сдвиг использует CL; временные регистры не должны пересекаться с RCX,
         // иначе mov ecx / pop rcx затрут сохраняемое значение.
         pool.erase(std::remove(pool.begin(), pool.end(), REG_RCX), pool.end());
@@ -639,7 +640,9 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
         case VmOp::Nor64:
         case VmOp::Nor32:
         case VmOp::Nand64:
-        case VmOp::Mul64: {
+        case VmOp::Nand32:
+        case VmOp::Mul64:
+        case VmOp::Mul32: {
             pop_value(t1);
             pop_value(t2);
             switch (spec.op) {
@@ -661,6 +664,13 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
                     a.alu_rr(4, t1, t2, 8);
                     a.not_r(t1, 8);
                     break;
+                case VmOp::Nand32:
+                    a.alu_rr(4, t1, t2, 4);
+                    a.not_r(t1, 4);
+                    break;
+                case VmOp::Mul32:
+                    a.imul_rr(t1, t2, 4);
+                    break;
                 default:  // Mul64
                     a.imul_rr(t1, t2, 8);
                     break;
@@ -670,12 +680,15 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
             break;
         }
         case VmOp::Shl64:
-        case VmOp::Shr64: {
+        case VmOp::Shr64:
+        case VmOp::Shl32:
+        case VmOp::Shr32: {
+            const bool is32 = (spec.op == VmOp::Shl32 || spec.op == VmOp::Shr32);
             pop_value(t1);
             pop_value(t2);
             a.push_r(REG_RCX);
             a.mov_rr(REG_RCX, t2, 4);
-            a.shift_cl(spec.op == VmOp::Shl64 ? 4 : 5, t1, 8);
+            a.shift_cl((spec.op == VmOp::Shl64 || spec.op == VmOp::Shl32) ? 4 : 5, t1, is32 ? 4 : 8);
             a.pushfq();
             a.pop_r(t3);
             a.pop_r(REG_RCX);
@@ -897,10 +910,11 @@ std::vector<std::uint8_t> build_pe(const std::vector<std::uint8_t>& text, const 
 std::vector<SemSpec> build_semantic_pool() {
     static const VmOp kBaseOps[] = {
         VmOp::PushImm64, VmOp::PushImm32, VmOp::PushReg64, VmOp::PushReg32, VmOp::PopReg64, VmOp::PopReg32,
-        VmOp::Add64,     VmOp::Add32,     VmOp::Nor64,     VmOp::Nor32,     VmOp::Nand64,  VmOp::Shl64,
-        VmOp::Shr64,     VmOp::Mul64,     VmOp::Div64,     VmOp::Idiv64,    VmOp::Shld64,  VmOp::Shrd64,
-        VmOp::SetKey64,  VmOp::ReadMem64, VmOp::WriteMem64, VmOp::PushVSP,  VmOp::PopVSP,    VmOp::PushFlags,
-        VmOp::PopFlags,  VmOp::Jmp,       VmOp::VmExit};
+        VmOp::Add64,     VmOp::Add32,     VmOp::Nor64,     VmOp::Nor32,     VmOp::Nand64,  VmOp::Nand32,
+        VmOp::Shl64,     VmOp::Shr64,     VmOp::Shl32,     VmOp::Shr32,     VmOp::Mul64,   VmOp::Mul32,
+        VmOp::Div64,     VmOp::Idiv64,    VmOp::Shld64,    VmOp::Shrd64,    VmOp::SetKey64, VmOp::ReadMem64,
+        VmOp::WriteMem64, VmOp::PushVSP,  VmOp::PopVSP,    VmOp::PushFlags, VmOp::PopFlags, VmOp::Jmp,
+        VmOp::VmExit};
     std::vector<SemSpec> pool;
     for (VmOp op : kBaseOps) {
         pool.push_back(SemSpec{op, VmCond::E});
@@ -1079,6 +1093,22 @@ FixtureImage generate_fixture(std::uint64_t seed) {
             push_imm64(8),
             simple(VmOp::Shrd64),
             reg_insn(VmOp::PopReg64, slot_of(REG_R13)),
+            push_imm64(3),
+            push_imm64(0x12345678ull),
+            simple(VmOp::Shl32),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R14)),
+            push_imm64(0x12345678ull),
+            push_imm64(0x0F0F0F0Full),
+            simple(VmOp::Nand32),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R15)),
+            push_imm64(1),
+            push_imm64(0x80000000ull),
+            simple(VmOp::Shr32),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R8)),
+            push_imm64(7),
+            push_imm64(9),
+            simple(VmOp::Mul32),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R9)),
             reg_insn(VmOp::PopReg64, slot_of(REG_RAX)),
             simple(VmOp::PushVSP),
             simple(VmOp::PopVSP),

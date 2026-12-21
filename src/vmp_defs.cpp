@@ -26,12 +26,20 @@ const char* vm_op_name(VmOp op) {
             return "vNor32";
         case VmOp::Nand64:
             return "vNand64";
+        case VmOp::Nand32:
+            return "vNand32";
         case VmOp::Shl64:
             return "vShl64";
         case VmOp::Shr64:
             return "vShr64";
+        case VmOp::Shl32:
+            return "vShl32";
+        case VmOp::Shr32:
+            return "vShr32";
         case VmOp::Mul64:
             return "vMul64";
+        case VmOp::Mul32:
+            return "vMul32";
         case VmOp::Div64:
             return "vDiv64";
         case VmOp::Idiv64:

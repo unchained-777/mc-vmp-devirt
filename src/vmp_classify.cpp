@@ -198,12 +198,20 @@ std::uint64_t eval_binary(VmOp op, std::uint64_t a, std::uint64_t b) {
             return static_cast<std::uint64_t>(static_cast<std::uint32_t>(~((static_cast<std::uint32_t>(a)) | (static_cast<std::uint32_t>(b)))));
         case VmOp::Nand64:
             return ~(a & b);
+        case VmOp::Nand32:
+            return static_cast<std::uint64_t>(static_cast<std::uint32_t>(~((static_cast<std::uint32_t>(a)) & (static_cast<std::uint32_t>(b)))));
         case VmOp::Shl64:
             return a << (b & 63);
         case VmOp::Shr64:
             return a >> (b & 63);
+        case VmOp::Shl32:
+            return static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::uint32_t>(a) << (static_cast<std::uint32_t>(b) & 31)));
+        case VmOp::Shr32:
+            return static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::uint32_t>(a) >> (static_cast<std::uint32_t>(b) & 31)));
         case VmOp::Mul64:
             return a * b;
+        case VmOp::Mul32:
+            return static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::uint32_t>(a) * static_cast<std::uint32_t>(b)));
         default:
             return 0;
     }
@@ -583,8 +591,9 @@ bool classify_impl(const ProbeHarness& harness, const VmProfile& profile, std::u
         }
 
         // Бинарные операции: 2 pop + 1 push.
-        const VmOp candidates[] = {VmOp::Add64, VmOp::Add32, VmOp::Nor64, VmOp::Nor32,
-                                   VmOp::Nand64, VmOp::Shl64, VmOp::Shr64, VmOp::Mul64};
+        const VmOp candidates[] = {VmOp::Add64,  VmOp::Add32,  VmOp::Nor64,  VmOp::Nor32, VmOp::Nand64,
+                                   VmOp::Nand32, VmOp::Shl64,  VmOp::Shr64,  VmOp::Shl32, VmOp::Shr32,
+                                   VmOp::Mul64,  VmOp::Mul32};
         bool all_vd1_bin = true;
         for (const Trial& t : trials) {
             all_vd1_bin = all_vd1_bin && vip_delta(t) == 1;
