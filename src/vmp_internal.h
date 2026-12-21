@@ -14,7 +14,7 @@ constexpr std::uint64_t kEntryStackBase = 0x0000000071000000ull;
 constexpr std::uint64_t kEntryStackSize = 0x20000ull;
 constexpr std::uint64_t kEntryInitialRsp = kEntryStackBase + 0x18000ull;
 constexpr std::uint64_t kEntryReturnSentinel = 0x0000000061610000ull;
-constexpr std::uint64_t kEntryFlagsSentinel = 0x857ull;
+constexpr std::uint64_t kEntryFlagsSentinel = 0xA57ull;  // CF|PF|AF|ZF|OF (0x857) + IF (0x200)
 
 inline std::uint64_t devirt_reg_sentinel(int reg) {
     return 0x5245470000000000ull | (static_cast<std::uint64_t>(reg + 1) << 32);

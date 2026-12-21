@@ -147,7 +147,7 @@ void set_logic_flags(Registers& regs, std::uint64_t result, int size) {
     if (parity_even(static_cast<std::uint8_t>(result & 0xFF))) {
         f |= kFlagPF;
     }
-    regs.rflags = f | 0x2;
+    regs.rflags = f | kFixedFlagBits;
 }
 
 enum AluOp { ALU_ADD = 0, ALU_OR = 1, ALU_ADC = 2, ALU_SBB = 3, ALU_AND = 4, ALU_SUB = 5, ALU_XOR = 6, ALU_CMP = 7 };
@@ -230,7 +230,7 @@ std::uint64_t apply_alu(Registers& regs, int op, int size, std::uint64_t a, std:
     if (parity_even(static_cast<std::uint8_t>(res & 0xFF))) {
         f |= kFlagPF;
     }
-    regs.rflags = f | 0x2;
+    regs.rflags = f | kFixedFlagBits;
     return res;
 }
 
@@ -261,7 +261,7 @@ std::uint64_t apply_inc_dec(Registers& regs, int size, std::uint64_t value, bool
     if (((a ^ b ^ res) & 0x10) != 0) {
         f |= kFlagAF;
     }
-    regs.rflags = f | 0x2;
+    regs.rflags = f | kFixedFlagBits;
     return res;
 }
 
@@ -342,6 +342,18 @@ std::uint64_t apply_shift(Registers& regs, int op, int size, std::uint64_t value
         default:
             return v;
     }
+    if (op == 0 || op == 1) {
+        // ROL/ROR: меняются только CF и (при count == 1) OF; SF/ZF/AF/PF сохраняются.
+        std::uint64_t f = regs.rflags & ~(kFlagCF | kFlagOF);
+        if (cf) {
+            f |= kFlagCF;
+        }
+        if (of) {
+            f |= kFlagOF;
+        }
+        regs.rflags = f | kFixedFlagBits;
+        return res;
+    }
     std::uint64_t f = regs.rflags & ~(kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagOF);
     if (cf) {
         f |= kFlagCF;
@@ -358,7 +370,7 @@ std::uint64_t apply_shift(Registers& regs, int op, int size, std::uint64_t value
     if (parity_even(static_cast<std::uint8_t>(res & 0xFF))) {
         f |= kFlagPF;
     }
-    regs.rflags = f | 0x2;
+    regs.rflags = f | kFixedFlagBits;
     return res;
 }
 
@@ -487,7 +499,7 @@ std::uint64_t apply_double_shift(Registers& regs, bool right, int size, std::uin
     if (parity_even(static_cast<std::uint8_t>(res & 0xFF))) {
         f |= kFlagPF;
     }
-    regs.rflags = f | 0x2;
+    regs.rflags = f | kFixedFlagBits;
     return res;
 }
 
@@ -530,7 +542,7 @@ std::uint64_t apply_rotate_carry(Registers& regs, bool right, int size, std::uin
             f |= kFlagOF;
         }
     }
-    regs.rflags = f | 0x2;
+    regs.rflags = f | kFixedFlagBits;
     return v;
 }
 
@@ -1196,13 +1208,13 @@ bool Emulator::step() {
         // --- pushfq / popfq ---
         case 0x9C: {
             finish();
-            push64((regs.rflags & kEmulatedFlagMask) | 0x2);
+            push64((regs.rflags & kEmulatedFlagMask) | kFixedFlagBits);
             return true;
         }
         case 0x9D: {
             finish();
             const std::uint64_t value = pop64();
-            regs.rflags = (value & kEmulatedFlagMask) | 0x2;
+            regs.rflags = (value & kEmulatedFlagMask) | kFixedFlagBits;
             return true;
         }
         case 0x9E: {  // sahf: AH -> CF/PF/AF/ZF/SF
@@ -1214,7 +1226,7 @@ bool Emulator::step() {
             if (ah & 0x10) f |= kFlagAF;
             if (ah & 0x40) f |= kFlagZF;
             if (ah & 0x80) f |= kFlagSF;
-            regs.rflags = f | 0x2;
+            regs.rflags = f | kFixedFlagBits;
             return true;
         }
         case 0x9F: {  // lahf: CF/PF/AF/ZF/SF -> AH
@@ -1227,6 +1239,74 @@ bool Emulator::step() {
             if (f & kFlagZF) ah |= 0x40;
             if (f & kFlagSF) ah |= 0x80;
             regs.gpr[REG_RAX] = (regs.gpr[REG_RAX] & ~0xFF00ull) | (ah << 8);
+            return true;
+        }
+        // --- строковые инструкции: movs/cmps/stos/lods/scas ---
+        case 0xA4:
+        case 0xA5:
+        case 0xA6:
+        case 0xA7:
+        case 0xAA:
+        case 0xAB:
+        case 0xAC:
+        case 0xAD:
+        case 0xAE:
+        case 0xAF: {
+            const int size = ((opcode & 1) == 0) ? 1 : d.opsize;
+            finish();
+            const bool rep = d.pf3 || d.pf2;
+            const bool compare_op = (opcode == 0xA6 || opcode == 0xA7 || opcode == 0xAE || opcode == 0xAF);
+            const bool stop_on_equal = d.pf3;  // F3 = REPE/REPZ, F2 = REPNE/REPNZ
+            const std::uint64_t delta = (regs.rflags & kFlagDF) ? (0ull - static_cast<std::uint64_t>(size))
+                                                                : static_cast<std::uint64_t>(size);
+            auto one = [&]() -> bool {  // для compare_op: продолжать ли цикл
+                switch (opcode) {
+                    case 0xA4:
+                    case 0xA5: {  // movs
+                        const std::uint64_t value = mem.read(regs.gpr[REG_RSI], size);
+                        mem.write(regs.gpr[REG_RDI], size, value);
+                        regs.gpr[REG_RSI] += delta;
+                        regs.gpr[REG_RDI] += delta;
+                        return true;
+                    }
+                    case 0xAA:
+                    case 0xAB:  // stos
+                        mem.write(regs.gpr[REG_RDI], size, d.get_reg(REG_RAX, size));
+                        regs.gpr[REG_RDI] += delta;
+                        return true;
+                    case 0xAC:
+                    case 0xAD:  // lods
+                        d.set_reg(REG_RAX, size, mem.read(regs.gpr[REG_RSI], size));
+                        regs.gpr[REG_RSI] += delta;
+                        return true;
+                    case 0xAE:
+                    case 0xAF: {  // scas: acc - [rdi]
+                        apply_alu(regs, ALU_CMP, size, d.get_reg(REG_RAX, size),
+                                  mem.read(regs.gpr[REG_RDI], size));
+                        regs.gpr[REG_RDI] += delta;
+                        return ((regs.rflags & kFlagZF) != 0) == stop_on_equal;
+                    }
+                    default: {  // 0xA6/0xA7 cmps: [rsi] - [rdi]
+                        const std::uint64_t a = mem.read(regs.gpr[REG_RSI], size);
+                        const std::uint64_t b = mem.read(regs.gpr[REG_RDI], size);
+                        apply_alu(regs, ALU_CMP, size, a, b);
+                        regs.gpr[REG_RSI] += delta;
+                        regs.gpr[REG_RDI] += delta;
+                        return ((regs.rflags & kFlagZF) != 0) == stop_on_equal;
+                    }
+                }
+            };
+            if (!rep) {
+                one();
+                return true;
+            }
+            while (regs.gpr[REG_RCX] != 0) {
+                const bool keep_going = one();
+                regs.gpr[REG_RCX] -= 1;
+                if (compare_op && !keep_going) {
+                    break;
+                }
+            }
             return true;
         }
         // --- test al/AX, imm ---
@@ -1627,10 +1707,12 @@ bool Emulator::step() {
         }
         // --- group5: FF ---
         case 0xFF: {
-            const int size = d.p66 ? 2 : 8;
             const Decoder::ModRM m = d.decode_modrm();
             const int sub = m.reg & 7;
             if (sub == 0 || sub == 1) {
+                // FF /0 и /1 (inc/dec r/m): размер операнда обычный — 32 по умолчанию,
+                // 64 с REX.W, 16 с 0x66; 32-битная запись обнуляет верхние 32 бита.
+                const int size = d.opsize;
                 const std::uint64_t next_rip = finish();
                 const std::uint64_t value = d.read_rm(m, size, next_rip);
                 d.write_rm(m, size, next_rip, apply_inc_dec(regs, size, value, sub == 1));

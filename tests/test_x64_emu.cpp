@@ -134,7 +134,8 @@ void test_stack_and_rsp() {
     h.emu.regs.rflags = 0x857;  // эмуляция не трогает флаги этими инструкциями
     h.run();
     expect_eq_u64(h.emu.regs.gpr[REG_RBX], 0x1234, "push/pop r64");
-    expect_eq_u64(h.emu.regs.gpr[REG_RCX], (0x857 & kEmulatedFlagMask) | 0x2, "pushfq/pop сохраняет флаги");
+    expect_eq_u64(h.emu.regs.gpr[REG_RCX], (0x857 & kEmulatedFlagMask) | kFixedFlagBits,
+                  "pushfq/pop сохраняет флаги (включая бит 1 и IF)");
     expect_eq_u64(h.emu.regs.gpr[REG_RSP], kStackTop + 8, "rsp сбалансирован после ret");
 }
 
@@ -356,8 +357,176 @@ void test_rcl_rcr_lahf_sahf() {
     // mov rax, 0x4100; sahf; lahf; pushfq; pop rcx; ret
     h3.load({0x48, 0xC7, 0xC0, 0x00, 0x41, 0x00, 0x00, 0x9E, 0x9F, 0x9C, 0x59, 0xC3});
     h3.run();
-    expect_eq_u64(h3.emu.regs.gpr[REG_RCX], 0x43, "sahf: AH=0x41 -> CF|ZF");
+    expect_eq_u64(h3.emu.regs.gpr[REG_RCX], 0x243, "sahf: AH=0x41 -> CF|ZF (+IF в pushfq)");
     expect_eq_u64(h3.emu.regs.gpr[REG_RAX] & 0xFF00ull, 0x4300ull, "lahf: флаги -> AH (CF|ZF|bit1)");
+}
+
+void test_rol_ror_flags() {
+    // ROL/ROR меняют только CF и (при count == 1) OF; SF/ZF/AF/PF сохраняются.
+    Harness h;
+    h.emu.regs.rflags = kFlagPF | kFlagZF | kFlagSF | kFlagAF | 0x2;
+    // mov rax, 0x8000000000000000; rol rax, 1; ret
+    h.load({0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0x48, 0xD1, 0xC0,
+            0xC3});
+    h.run();
+    expect_eq_u64(h.emu.regs.gpr[REG_RAX], 1, "rol rax, 1: 0x8000... -> 1");
+    expect((h.emu.regs.rflags & kFlagCF) != 0, "rol rax, 1: CF=1");
+    expect((h.emu.regs.rflags & kFlagOF) != 0, "rol rax, 1: OF=1");
+    expect((h.emu.regs.rflags & kFlagPF) != 0 && (h.emu.regs.rflags & kFlagZF) != 0 &&
+               (h.emu.regs.rflags & kFlagSF) != 0 && (h.emu.regs.rflags & kFlagAF) != 0,
+           "rol rax, 1: PF/ZF/SF/AF сохранены");
+
+    Harness h2;
+    h2.emu.regs.rflags = kFlagPF | kFlagZF | kFlagSF | kFlagAF | 0x2;
+    // mov rax, 0x4000000000000000; rol rax, 2; ret
+    h2.load({0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
+             0x48, 0xC1, 0xC0, 0x02,
+             0xC3});
+    h2.run();
+    expect_eq_u64(h2.emu.regs.gpr[REG_RAX], 1, "rol rax, 2: 0x4000... -> 1");
+    expect((h2.emu.regs.rflags & kFlagCF) != 0, "rol rax, 2: CF = младший бит результата");
+    expect((h2.emu.regs.rflags & kFlagPF) != 0 && (h2.emu.regs.rflags & kFlagZF) != 0 &&
+               (h2.emu.regs.rflags & kFlagSF) != 0 && (h2.emu.regs.rflags & kFlagAF) != 0,
+           "rol rax, 2: PF/ZF/SF/AF сохранены (а не пересчитаны по результату)");
+
+    Harness h3;
+    h3.emu.regs.rflags = kFlagPF | kFlagZF | kFlagSF | 0x2;
+    // mov rax, 1; ror rax, 1; ret
+    h3.load({0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00,
+             0x48, 0xD1, 0xC8,
+             0xC3});
+    h3.run();
+    expect_eq_u64(h3.emu.regs.gpr[REG_RAX], 0x8000000000000000ull, "ror rax, 1: 1 -> 0x8000...");
+    expect((h3.emu.regs.rflags & kFlagCF) != 0 && (h3.emu.regs.rflags & kFlagOF) != 0,
+           "ror rax, 1: CF=1, OF=1");
+    expect((h3.emu.regs.rflags & kFlagPF) != 0 && (h3.emu.regs.rflags & kFlagZF) != 0 &&
+               (h3.emu.regs.rflags & kFlagSF) != 0,
+           "ror rax, 1: PF/ZF/SF сохранены");
+}
+
+void test_pushfq_fixed_bits() {
+    Harness h;
+    // mov eax, 1; add eax, 1; pushfq; pop rcx; ret
+    h.load({0xB8, 0x01, 0x00, 0x00, 0x00,
+            0x83, 0xC0, 0x01,
+            0x9C, 0x59, 0xC3});
+    h.run();
+    expect((h.emu.regs.gpr[REG_RCX] & kFixedFlagBits) == kFixedFlagBits,
+           "pushfq после ALU сохраняет бит 1 и IF (0x202)");
+
+    Harness h2;
+    // xor eax, eax; push rax; popfq; pushfq; pop rcx; ret
+    h2.load({0x31, 0xC0, 0x50, 0x9D, 0x9C, 0x59, 0xC3});
+    h2.run();
+    expect_eq_u64(h2.emu.regs.gpr[REG_RCX], kFixedFlagBits,
+                  "popfq из 0 оставляет бит 1 и IF, pushfq их отдаёт (0x202)");
+}
+
+void test_inc_dec_sizes() {
+    Harness h;
+    // mov rax, 0x300000001; dec eax; ret
+    h.load({0x48, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            0xFF, 0xC8,
+            0xC3});
+    h.run();
+    expect_eq_u64(h.emu.regs.gpr[REG_RAX], 0, "dec eax: 32-битный dec обнуляет верхние 32 бита");
+
+    Harness h2;
+    // mov rdi, 0x300000000; inc edi; ret
+    h2.load({0x48, 0xBF, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+             0xFF, 0xC7,
+             0xC3});
+    h2.run();
+    expect_eq_u64(h2.emu.regs.gpr[REG_RDI], 1, "inc edi: 32-битный inc обнуляет верхние 32 бита");
+
+    Harness h3;
+    // mov rdi, 0x300000001; dec rdi (REX.W); ret
+    h3.load({0x48, 0xBF, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+             0x48, 0xFF, 0xCF,
+             0xC3});
+    h3.run();
+    expect_eq_u64(h3.emu.regs.gpr[REG_RDI], 0x300000000ull, "dec rdi (REX.W): 64-битный dec");
+}
+
+void test_string_ops() {
+    // rep movsb
+    Harness h;
+    const std::uint8_t src[] = {0x11, 0x22, 0x33, 0x44};
+    h.emu.mem.load_region(kData, src, sizeof(src));
+    h.emu.regs.gpr[REG_RSI] = kData;
+    h.emu.regs.gpr[REG_RDI] = kData + 0x100;
+    h.emu.regs.gpr[REG_RCX] = 4;
+    h.load({0xF3, 0xA4, 0xC3});
+    h.run();
+    expect_eq_u64(h.emu.mem.peek(kData + 0x100, 4), 0x44332211ull, "rep movsb: скопировано 4 байта");
+    expect(h.emu.regs.gpr[REG_RSI] == kData + 4 && h.emu.regs.gpr[REG_RDI] == kData + 0x104 &&
+               h.emu.regs.gpr[REG_RCX] == 0,
+           "rep movsb: rsi/rdi/rcx обновлены");
+
+    // rep stosq
+    Harness s;
+    s.emu.regs.gpr[REG_RDI] = kData + 0x200;
+    s.emu.regs.gpr[REG_RCX] = 3;
+    s.emu.regs.gpr[REG_RAX] = 0x1122334455667788ull;
+    s.load({0xF3, 0x48, 0xAB, 0xC3});
+    s.run();
+    expect(s.emu.mem.peek(kData + 0x200, 8) == 0x1122334455667788ull &&
+               s.emu.mem.peek(kData + 0x210, 8) == 0x1122334455667788ull &&
+               s.emu.regs.gpr[REG_RDI] == kData + 0x218 && s.emu.regs.gpr[REG_RCX] == 0,
+           "rep stosq: 3 qword записаны, rdi += 24, rcx = 0");
+
+    // repe cmpsb: совпадают 2 байта, на третьем различие
+    Harness c;
+    const std::uint8_t a1[] = {0x01, 0x02, 0x04, 0x04, 0x05};
+    const std::uint8_t b1[] = {0x01, 0x02, 0x03, 0x04, 0x05};
+    c.emu.mem.load_region(kData, a1, sizeof(a1));
+    c.emu.mem.load_region(kData + 0x300, b1, sizeof(b1));
+    c.emu.regs.gpr[REG_RSI] = kData;
+    c.emu.regs.gpr[REG_RDI] = kData + 0x300;
+    c.emu.regs.gpr[REG_RCX] = 5;
+    c.load({0xF3, 0xA6, 0xC3});
+    c.run();
+    expect(c.emu.regs.gpr[REG_RCX] == 2 && c.emu.regs.gpr[REG_RSI] == kData + 3 &&
+               c.emu.regs.gpr[REG_RDI] == kData + 0x303 && (c.emu.regs.rflags & kFlagZF) == 0,
+           "repe cmpsb: останов на первом различии (3 итерации, ZF=0)");
+
+    // repne scasb: поиск 0x5A
+    Harness sc;
+    const std::uint8_t hay[] = {0x10, 0x20, 0x30, 0x5A, 0x50, 0x60, 0x70, 0x80};
+    sc.emu.mem.load_region(kData, hay, sizeof(hay));
+    sc.emu.regs.gpr[REG_RDI] = kData;
+    sc.emu.regs.gpr[REG_RCX] = 8;
+    sc.emu.regs.gpr[REG_RAX] = 0x5A;
+    sc.load({0xF2, 0xAE, 0xC3});
+    sc.run();
+    expect(sc.emu.regs.gpr[REG_RDI] == kData + 4 && sc.emu.regs.gpr[REG_RCX] == 4 &&
+               (sc.emu.regs.rflags & kFlagZF) != 0,
+           "repne scasb: нашёл 0x5A на позиции 3 (rdi = +4, rcx = 4, ZF=1)");
+
+    // DF=1: rep movsb копирует назад
+    Harness b;
+    const std::uint8_t back[] = {0x11, 0x22, 0x33, 0x44};
+    b.emu.mem.load_region(kData, back, sizeof(back));
+    b.emu.regs.rflags |= kFlagDF;
+    b.emu.regs.gpr[REG_RSI] = kData + 3;
+    b.emu.regs.gpr[REG_RDI] = kData + 0x403;
+    b.emu.regs.gpr[REG_RCX] = 4;
+    b.load({0xF3, 0xA4, 0xC3});
+    b.run();
+    expect_eq_u64(b.emu.mem.peek(kData + 0x400, 4), 0x44332211ull,
+                  "rep movsb с DF=1 копирует в обратном порядке");
+    expect(b.emu.regs.gpr[REG_RSI] == kData - 1 && b.emu.regs.gpr[REG_RDI] == kData + 0x3ff,
+           "rep movsb с DF=1: индексы уменьшаются");
+
+    // lodsq
+    Harness l;
+    l.emu.mem.write(kData, 8, 0xCAFEBABE12345678ull);
+    l.emu.regs.gpr[REG_RSI] = kData;
+    l.load({0x48, 0xAD, 0xC3});
+    l.run();
+    expect_eq_u64(l.emu.regs.gpr[REG_RAX], 0xCAFEBABE12345678ull, "lodsq: rax из [rsi]");
+    expect_eq_u64(l.emu.regs.gpr[REG_RSI], kData + 8, "lodsq: rsi += 8");
 }
 
 void test_cmpxchg_xadd() {
@@ -441,6 +610,10 @@ int main() {
     test_div_idiv();
     test_shld_shrd();
     test_rcl_rcr_lahf_sahf();
+    test_rol_ror_flags();
+    test_pushfq_fixed_bits();
+    test_inc_dec_sizes();
+    test_string_ops();
     test_cmpxchg_xadd();
     test_memory_log_and_clone();
     if (g_failures == 0) {

@@ -40,6 +40,11 @@ constexpr std::uint64_t kFlagOF = 1ull << 11;
 // Бит1 всегда 1; остальные биты, которые эмулируются, — CF/PF/AF/ZF/SF/DF/OF.
 constexpr std::uint64_t kEmulatedFlagMask = kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagDF | kFlagOF;
 
+// В пользовательском режиме бит 1 и IF (бит 9) постоянно равны 1. Их сохраняют
+// pushfq/popfq и обновления флагов — как на реальном CPU (важно для VMProtect,
+// который читает RFLAGS через pushfq и использует как данные).
+constexpr std::uint64_t kFixedFlagBits = 0x2 | 0x200;
+
 struct MemoryAccess {
     std::uint64_t addr = 0;
     std::uint8_t size = 0;
