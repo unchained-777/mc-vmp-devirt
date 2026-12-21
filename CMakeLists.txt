@@ -48,3 +48,8 @@ add_executable(test_fixture_smoke tests/test_fixture_smoke.cpp)
 target_link_libraries(test_fixture_smoke PRIVATE mcvmp_fixture)
 mcvmp_enable_warnings(test_fixture_smoke)
 add_test(NAME fixture_smoke COMMAND test_fixture_smoke)
+
+add_executable(mcvmp_cli tools/mcvmp_cli.cpp)
+set_target_properties(mcvmp_cli PROPERTIES OUTPUT_NAME "mcvmp")
+target_link_libraries(mcvmp_cli PRIVATE mcvmp mcvmp_fixture)
+mcvmp_enable_warnings(mcvmp_cli)

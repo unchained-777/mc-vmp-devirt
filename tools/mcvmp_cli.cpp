@@ -1,0 +1,193 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "mcvmp/pe_image.h"
+#include "mcvmp/vmp_devirt.h"
+#include "vmp_fixture.h"
+
+namespace {
+
+using namespace mcvmp;
+
+void print_usage() {
+    std::printf(
+        "mcvmp — статический девиртуализатор VMP3-подобных VM (x64)\n"
+        "\n"
+        "Команды:\n"
+        "  mcvmp scan <file.exe>\n"
+        "      найти VM-входы (push imm32; call/jmp vm_entry)\n"
+        "  mcvmp devirt <file.exe> [--entry N] [--max-instructions N]\n"
+        "      восстановить профиль VM, классифицировать обработчики и поднять байткод\n"
+        "  mcvmp gen-fixture <out.exe> [--seed N]\n"
+        "      сгенерировать синтетический защищённый PE для демонстрации\n");
+}
+
+bool parse_u64(const char* text, std::uint64_t& out) {
+    if (text == nullptr || *text == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 0);
+    if (end == text || *end != '\0') {
+        return false;
+    }
+    out = static_cast<std::uint64_t>(value);
+    return true;
+}
+
+int cmd_scan(const std::string& path) {
+    PeImage pe;
+    std::string error;
+    if (!pe.parse_file(path, &error)) {
+        std::printf("ошибка: %s\n", error.c_str());
+        return 1;
+    }
+    std::string diagnostic;
+    const std::vector<VmEntryPoint> entries = scan_vm_entries(pe, &diagnostic);
+    std::printf("VM-входов найдено: %zu\n", entries.size());
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const VmEntryPoint& entry = entries[i];
+        std::printf("  [%zu] stub 0x%llX -> vm_entry 0x%llX, байткод RVA 0x%X (VA 0x%llX), %s\n", i,
+                    static_cast<unsigned long long>(entry.stub_va), static_cast<unsigned long long>(entry.vm_entry_va),
+                    entry.bytecode_rva, static_cast<unsigned long long>(pe.image_base + entry.bytecode_rva),
+                    entry.tail_opcode == 0xE8 ? "call" : "jmp");
+    }
+    return 0;
+}
+
+int cmd_devirt(const std::string& path, std::uint64_t entry_index, int max_instructions) {
+    PeImage pe;
+    std::string error;
+    if (!pe.parse_file(path, &error)) {
+        std::printf("ошибка: %s\n", error.c_str());
+        return 1;
+    }
+    const std::vector<VmEntryPoint> entries = scan_vm_entries(pe);
+    if (entries.empty()) {
+        std::printf("VM-входы не найдены\n");
+        return 1;
+    }
+    if (entry_index >= entries.size()) {
+        std::printf("ошибка: --entry %llu вне диапазона (входов %zu)\n", static_cast<unsigned long long>(entry_index),
+                    entries.size());
+        return 1;
+    }
+    const VmEntryPoint& entry = entries[static_cast<std::size_t>(entry_index)];
+    std::printf("VM-вход [%llu]: stub 0x%llX -> vm_entry 0x%llX, байткод 0x%llX (RVA 0x%X)\n",
+                static_cast<unsigned long long>(entry_index), static_cast<unsigned long long>(entry.stub_va),
+                static_cast<unsigned long long>(entry.vm_entry_va),
+                static_cast<unsigned long long>(pe.image_base + entry.bytecode_rva), entry.bytecode_rva);
+
+    VmProfile profile;
+    if (!discover_profile(pe, entry, profile, &error)) {
+        std::printf("ошибка профиля: %s\n", error.c_str());
+        return 1;
+    }
+    ClassifiedTable table;
+    if (!classify_table(pe, profile, table, &error)) {
+        std::printf("ошибка классификации: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("обработчиков классифицировано: 64/64\n");
+    LiftedEntry lifted;
+    if (!lift_entry(pe, entry, profile, table, lifted, &error, max_instructions)) {
+        std::printf("ошибка лифтинга: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("блоков: %zu, инструкций: %d\n", lifted.blocks.size(), lifted.instruction_count);
+    print_lifted_entry(lifted, profile, std::cout);
+    return 0;
+}
+
+int cmd_gen_fixture(const std::string& path, std::uint64_t seed) {
+    const FixtureImage fixture = generate_fixture(seed);
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        std::printf("ошибка: не удалось открыть на запись %s\n", path.c_str());
+        return 1;
+    }
+    out.write(reinterpret_cast<const char*>(fixture.file.data()), static_cast<std::streamsize>(fixture.file.size()));
+    if (!out) {
+        std::printf("ошибка записи %s\n", path.c_str());
+        return 1;
+    }
+    std::printf("сгенерирован %s: %zu байт, seed %llu, роли vip=%s vsp=%s key=%s table=%s ctx=%s, "
+                "обработчиков %zu, входов %zu\n",
+                path.c_str(), fixture.file.size(), static_cast<unsigned long long>(seed),
+                kRegisterNames[fixture.role_reg[0]], kRegisterNames[fixture.role_reg[1]],
+                kRegisterNames[fixture.role_reg[2]], kRegisterNames[fixture.role_reg[3]],
+                kRegisterNames[fixture.role_reg[4]], fixture.handlers.size(), fixture.entries.size());
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 2;
+    }
+    const std::string command = argv[1];
+    if (command == "scan") {
+        if (argc != 3) {
+            print_usage();
+            return 2;
+        }
+        return cmd_scan(argv[2]);
+    }
+    if (command == "devirt") {
+        if (argc < 3) {
+            print_usage();
+            return 2;
+        }
+        std::uint64_t entry_index = 0;
+        std::uint64_t max_instructions = 4096;
+        for (int i = 3; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--entry") == 0 && i + 1 < argc) {
+                if (!parse_u64(argv[++i], entry_index)) {
+                    std::printf("ошибка: некорректное значение --entry\n");
+                    return 2;
+                }
+            } else if (std::strcmp(argv[i], "--max-instructions") == 0 && i + 1 < argc) {
+                if (!parse_u64(argv[++i], max_instructions) || max_instructions == 0 || max_instructions > 1000000) {
+                    std::printf("ошибка: некорректное значение --max-instructions\n");
+                    return 2;
+                }
+            } else {
+                print_usage();
+                return 2;
+            }
+        }
+        return cmd_devirt(argv[2], entry_index, static_cast<int>(max_instructions));
+    }
+    if (command == "gen-fixture") {
+        if (argc < 3) {
+            print_usage();
+            return 2;
+        }
+        std::uint64_t seed = 1;
+        for (int i = 3; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+                if (!parse_u64(argv[++i], seed)) {
+                    std::printf("ошибка: некорректный --seed\n");
+                    return 2;
+                }
+            } else {
+                print_usage();
+                return 2;
+            }
+        }
+        return cmd_gen_fixture(argv[2], seed);
+    }
+    if (command == "--help" || command == "-h" || command == "help") {
+        print_usage();
+        return 0;
+    }
+    print_usage();
+    return 2;
+}
