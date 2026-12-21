@@ -63,18 +63,27 @@ enum class StubProbeOutcome {
     Error          // прочие ошибки эмулятора (MemoryError/DivError/Halt/None)
 };
 
+struct ProbeTransfer {
+    std::uint64_t step = 0;   // сколько инструкций исполнено к моменту перехода
+    std::uint64_t target = 0;
+    bool is_ret = false;      // true: ret, false: косвенный jmp
+};
+
 struct StubProbeResult {
     bool ran = false;
     StubProbeOutcome outcome = StubProbeOutcome::Error;
     EmuStop::Reason stop_reason = EmuStop::Reason::None;
-    std::uint64_t steps = 0;             // всего исполнено инструкций
-    int chained_rets = 0;                // сколько ret-переходов продолжено внутри образа
-    int chained_indirect_jmps = 0;       // сколько косвенных jmp продолжено (follow_indirect)
-    std::uint64_t target = 0;            // цель последнего ret/косвенного jmp
-    std::uint32_t target_rva = 0;  // RVA цели, если она в образе
+    std::uint64_t steps = 0;        // всего исполнено инструкций
+    int chained_rets = 0;           // сколько ret-переходов продолжено внутри образа
+    int chained_indirect_jmps = 0;  // сколько косвенных jmp продолжено (follow_indirect)
+    std::uint64_t target = 0;       // цель последнего ret/косвенного jmp
+    std::uint32_t target_rva = 0;   // RVA цели, если она в образе
     bool target_in_image = false;
     bool target_executable = false;
     std::string target_section;
+    std::vector<ProbeTransfer> transfers;         // все ret/косвенные jmp за прогон
+    std::uint64_t unique_instruction_count = 0;   // уникальных исполненных RIP
+    std::size_t visited_pages = 0;                // уникальных страниц с исполненным кодом
     Registers final_regs;  // состояние регистров на момент остановки
     std::string message;
 };

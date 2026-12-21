@@ -1,9 +1,12 @@
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "mcvmp/pe_image.h"
@@ -33,10 +36,11 @@ void print_usage() {
         "      кандидаты VMProtect-стабов: push imm32; call/jmp в другую исполняемую секцию\n"
         "  mcvmp sections <file>\n"
         "      карта секций: флаги, энтропия, original/runtime-кандидат, virtual-only\n"
-        "  mcvmp probe <file> <rva> [--steps N] [--follow]\n"
+        "  mcvmp probe <file> <rva> [--steps N] [--follow] [--stats]\n"
         "      эмуляционный пробник кода с RVA в синтетическом окружении (GPR=0,\n"
         "      стек 0x10000000); ret внутри исполняемых секций образа продолжаются,\n"
-        "      --follow продолжает и косвенные jmp внутри исполняемых секций\n"
+        "      --follow продолжает и косвенные jmp внутри исполняемых секций,\n"
+        "      --stats печатает статистику переходов и топ целей косвенных jmp\n"
         "  mcvmp stubs <file> [--steps N]\n"
         "      пробник всех кандидатов transitions: dispatch / wild-transfer / limit /\n"
         "      unsupported / error\n"
@@ -298,7 +302,7 @@ const char* emu_reason_label(EmuStop::Reason reason) {
     return "?";
 }
 
-int cmd_probe(const std::string& path, std::uint32_t rva, std::uint64_t max_steps, bool follow) {
+int cmd_probe(const std::string& path, std::uint32_t rva, std::uint64_t max_steps, bool follow, bool stats) {
     PeImage pe;
     std::string error;
     if (!pe.parse_file(path, &error)) {
@@ -337,6 +341,49 @@ int cmd_probe(const std::string& path, std::uint32_t rva, std::uint64_t max_step
         }
         if (!r.message.empty()) {
             std::printf("  детали: %s\n", r.message.c_str());
+        }
+    }
+    if (stats) {
+        std::size_t ret_count = 0, jmp_count = 0;
+        std::unordered_map<std::uint64_t, int> jmp_counts;
+        for (const ProbeTransfer& transfer : r.transfers) {
+            if (transfer.is_ret) {
+                ++ret_count;
+            } else {
+                ++jmp_count;
+                jmp_counts[transfer.target] += 1;
+            }
+        }
+        std::printf("  переходов: %zu (ret %zu, косвенных jmp %zu), уникальных целей jmp: %zu\n",
+                    r.transfers.size(), ret_count, jmp_count, jmp_counts.size());
+        std::printf("  покрытие: уникальных RIP %llu, страниц кода %zu\n",
+                    static_cast<unsigned long long>(r.unique_instruction_count), r.visited_pages);
+        std::vector<std::pair<std::uint64_t, int>> top(jmp_counts.begin(), jmp_counts.end());
+        std::sort(top.begin(), top.end(), [](const std::pair<std::uint64_t, int>& a,
+                                             const std::pair<std::uint64_t, int>& b) {
+            if (a.second != b.second) {
+                return a.second > b.second;
+            }
+            return a.first < b.first;
+        });
+        const std::size_t limit = std::min<std::size_t>(top.size(), 10);
+        if (limit != 0) {
+            std::printf("  топ целей косвенных jmp:\n");
+            for (std::size_t i = 0; i < limit; ++i) {
+                std::uint32_t target_rva = 0;
+                const PeSection* section = nullptr;
+                if (pe.va_to_rva(top[i].first, target_rva)) {
+                    section = pe.section_for_rva(target_rva);
+                }
+                if (section != nullptr) {
+                    std::printf("    %3d× 0x%llX  %s RVA 0x%X\n", top[i].second,
+                                static_cast<unsigned long long>(top[i].first), section->name.c_str(),
+                                target_rva);
+                } else {
+                    std::printf("    %3d× 0x%llX  (вне образа)\n", top[i].second,
+                                static_cast<unsigned long long>(top[i].first));
+                }
+            }
         }
     }
     return 0;
@@ -514,6 +561,7 @@ int main(int argc, char** argv) {
         std::uint64_t rva = 0;
         std::uint64_t steps = 100000;
         bool follow = false;
+        bool stats = false;
         if (!parse_u64(argv[3], rva) || rva > 0xFFFFFFFFull) {
             std::printf("ошибка: некорректный RVA\n");
             return 2;
@@ -526,12 +574,14 @@ int main(int argc, char** argv) {
                 }
             } else if (std::strcmp(argv[i], "--follow") == 0) {
                 follow = true;
+            } else if (std::strcmp(argv[i], "--stats") == 0) {
+                stats = true;
             } else {
                 print_usage();
                 return 2;
             }
         }
-        return cmd_probe(argv[2], static_cast<std::uint32_t>(rva), steps, follow);
+        return cmd_probe(argv[2], static_cast<std::uint32_t>(rva), steps, follow, stats);
     }
     if (command == "stubs") {
         if (argc < 3) {

@@ -284,12 +284,20 @@ int main(int argc, char** argv) {
         expect(r.ran && r.outcome == StubProbeOutcome::WildTransfer && r.stop_reason == EmuStop::Reason::Ret &&
                    r.steps == 1 && r.chained_rets == 0 && r.target == 0 && !r.target_in_image,
                "probe: ret в 0 -> wild-transfer за 1 шаг");
+        expect(r.transfers.size() == 1 && r.transfers[0].is_ret && r.transfers[0].step == 1 &&
+                   r.transfers[0].target == 0 && r.unique_instruction_count == 1 && r.visited_pages == 1,
+               "probe: transfers/покрытие для одного ret");
 
         r = probe_stub(pe, 0x1020, 1000);
         expect(r.ran && r.outcome == StubProbeOutcome::Dispatch && r.stop_reason == EmuStop::Reason::IndirectJmp &&
                    r.chained_rets == 1 && r.steps == 5 && r.target_in_image && r.target_executable &&
                    r.target_rva == 0x2018 && r.target_section == ".code2",
                "probe: ret-цепочка внутри образа продолжается до косвенного jmp (dispatch)");
+        expect(r.transfers.size() == 2 && r.transfers[0].is_ret && r.transfers[0].step == 3 &&
+                   r.transfers[0].target == pe.image_base + 0x2010 && !r.transfers[1].is_ret &&
+                   r.transfers[1].step == 5 && r.transfers[1].target == pe.image_base + 0x2018 &&
+                   r.unique_instruction_count == 5 && r.visited_pages == 2,
+               "probe: история переходов (ret+indirect jmp) и уникальные RIP/страницы");
 
         r = probe_stub(pe, 0x1030, 1000);
         expect(r.ran && r.outcome == StubProbeOutcome::WildTransfer &&
@@ -317,6 +325,11 @@ int main(int argc, char** argv) {
                    r.stop_reason == EmuStop::Reason::IndirectJmp && r.chained_indirect_jmps == 1 &&
                    r.steps == 4 && r.target == 0x1122334455667788ull && !r.target_in_image,
                "probe --follow: косвенный jmp внутри образа продолжается до wild jmp");
+        expect(r.transfers.size() == 2 && !r.transfers[0].is_ret && r.transfers[0].step == 2 &&
+                   r.transfers[0].target == pe.image_base + 0x2040 && !r.transfers[1].is_ret &&
+                   r.transfers[1].step == 4 && r.transfers[1].target == 0x1122334455667788ull &&
+                   r.unique_instruction_count == 4 && r.visited_pages == 2,
+               "probe --follow: оба косвенных jmp в transfers, покрытие 4 RIP / 2 страницы");
 
         r = probe_stub(pe, 0x3000, 1000);
         expect(!r.ran && !r.message.empty(), "probe: неисполняемый RVA не запускается");
@@ -345,6 +358,10 @@ int main(int argc, char** argv) {
                        r.target_section == ".text" && r.target_rva != 0 &&
                        r.stop_reason == EmuStop::Reason::IndirectJmp,
                    "пробник: стаб фикстуры доходит до диспатчера (indirect jmp в .text)");
+            expect(!r.transfers.empty() && !r.transfers.back().is_ret && r.transfers.back().step == r.steps &&
+                       r.transfers.back().target == r.target && r.unique_instruction_count >= 2 &&
+                       r.visited_pages >= 1,
+                   "пробник: transfers и покрытие фиксируют переход на диспатчер");
         }
     }
 

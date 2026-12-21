@@ -1,5 +1,6 @@
 #include "mcvmp/vmp_devirt.h"
 
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -63,6 +64,8 @@ StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint
     emu.regs.rip = pe.image_base + start_rva;
     result.ran = true;
 
+    std::unordered_set<std::uint64_t> unique_rips;
+    std::unordered_set<std::uint64_t> executed_pages;
     std::uint64_t total_steps = 0;
     for (;;) {
         if (total_steps >= max_steps) {
@@ -70,23 +73,31 @@ StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint
             result.stop_reason = EmuStop::Reason::Limit;
             break;
         }
-        const EmuStop stop = emu.run(max_steps - total_steps);
+        unique_rips.insert(emu.regs.rip);
+        executed_pages.insert(emu.regs.rip >> 12);
+        const EmuStop stop = emu.run(1);
         total_steps += stop.steps;
-        if (stop.reason == EmuStop::Reason::Ret) {
-            const TargetLocation location = locate_target(pe, stop.target);
-            if (location.in_image && location.executable) {
-                ++result.chained_rets;
-                emu.regs.rip = stop.target;
-                continue;
-            }
-            result.outcome = StubProbeOutcome::WildTransfer;
-            result.stop_reason = stop.reason;
-            fill_target(result, pe, stop.target);
-            break;
+        if (stop.reason == EmuStop::Reason::Limit) {
+            continue;  // обычная инструкция, не переход
         }
-        if (stop.reason == EmuStop::Reason::IndirectJmp) {
+        if (stop.reason == EmuStop::Reason::Ret || stop.reason == EmuStop::Reason::IndirectJmp) {
+            ProbeTransfer transfer;
+            transfer.step = total_steps;
+            transfer.target = stop.target;
+            transfer.is_ret = (stop.reason == EmuStop::Reason::Ret);
+            result.transfers.push_back(transfer);
             const TargetLocation location = locate_target(pe, stop.target);
             fill_target(result, pe, stop.target);
+            if (stop.reason == EmuStop::Reason::Ret) {
+                if (location.in_image && location.executable) {
+                    ++result.chained_rets;
+                    emu.regs.rip = stop.target;
+                    continue;
+                }
+                result.outcome = StubProbeOutcome::WildTransfer;
+                result.stop_reason = stop.reason;
+                break;
+            }
             if (follow_indirect && location.in_image && location.executable) {
                 ++result.chained_indirect_jmps;
                 emu.regs.rip = stop.target;
@@ -110,6 +121,8 @@ StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint
     }
 
     result.steps = total_steps;
+    result.unique_instruction_count = unique_rips.size();
+    result.visited_pages = executed_pages.size();
     result.final_regs = emu.regs;
     return result;
 }
