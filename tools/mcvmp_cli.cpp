@@ -117,11 +117,13 @@ int cmd_gen_fixture(const std::string& path, std::uint64_t seed) {
         return 1;
     }
     std::printf("сгенерирован %s: %zu байт, seed %llu, роли vip=%s vsp=%s key=%s table=%s ctx=%s, "
-                "обработчиков %zu, входов %zu\n",
+                "диспетчер=%s, обработчиков %zu, входов %zu\n",
                 path.c_str(), fixture.file.size(), static_cast<unsigned long long>(seed),
                 kRegisterNames[fixture.role_reg[0]], kRegisterNames[fixture.role_reg[1]],
                 kRegisterNames[fixture.role_reg[2]], kRegisterNames[fixture.role_reg[3]],
-                kRegisterNames[fixture.role_reg[4]], fixture.handlers.size(), fixture.entries.size());
+                kRegisterNames[fixture.role_reg[4]],
+                fixture.dispatcher_style == 0 ? "jmp [table+idx*8]" : "jmp reg",
+                fixture.handlers.size(), fixture.entries.size());
     return 0;
 }
 

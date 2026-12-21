@@ -32,6 +32,14 @@ const char* vm_op_name(VmOp op) {
             return "vShr64";
         case VmOp::Mul64:
             return "vMul64";
+        case VmOp::Div64:
+            return "vDiv64";
+        case VmOp::Idiv64:
+            return "vIdiv64";
+        case VmOp::Shld64:
+            return "vShld64";
+        case VmOp::Shrd64:
+            return "vShrd64";
         case VmOp::ReadMem64:
             return "vReadMem64";
         case VmOp::WriteMem64:

@@ -59,6 +59,7 @@ struct FixtureImage {
     int flags_slot = 15;
     int slot_to_reg[16] = {};  // -1 для слота флагов
     int key_rotation = 0;
+    int dispatcher_style = 0;  // 0: jmp [table+idx*8], 1: mov r,[table+idx*8]; jmp r
     std::uint64_t initial_key = 0;
     std::uint64_t scratch_va = 0;
     std::vector<FixtureHandlerTruth> handlers;  // 64 записи таблицы

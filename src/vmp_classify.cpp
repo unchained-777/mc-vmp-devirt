@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace mcvmp {
@@ -604,6 +605,91 @@ bool classify_impl(const ProbeHarness& harness, const VmProfile& profile, std::u
                 *error = "бинарный обработчик " + hex64(handler_va) + ": совпадений " + std::to_string(matches.size());
             }
             return false;
+        }
+    }
+
+    if (d_vsp == 0) {
+        // Деление: 2 pop (делимое, делитель) + 2 push (частное наверху, остаток ниже).
+        bool all_ok = true;
+        for (const Trial& t : trials) {
+            all_ok = all_ok && vip_delta(t) == 1 && ctx_unchanged(t);
+        }
+        if (all_ok) {
+            std::vector<VmOp> matches;
+            for (VmOp op : {VmOp::Div64, VmOp::Idiv64}) {
+                bool ok = true;
+                for (const Trial& t : trials) {
+                    const std::uint64_t a = t.in.stack[0];
+                    const std::uint64_t b = t.in.stack[1];
+                    std::uint64_t q = 0;
+                    std::uint64_t r = 0;
+                    if (op == VmOp::Div64) {
+                        if (b != 0) {
+                            q = a / b;
+                            r = a % b;
+                        }
+                    } else {
+                        const std::int64_t sa = static_cast<std::int64_t>(a);
+                        const std::int64_t sb = static_cast<std::int64_t>(b);
+                        if (sb != 0 && !(sa == std::numeric_limits<std::int64_t>::min() && sb == -1)) {
+                            q = static_cast<std::uint64_t>(sa / sb);
+                            r = static_cast<std::uint64_t>(sa % sb);
+                        }
+                    }
+                    if (t.final_stack[0] != q || t.final_stack[1] != r) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    matches.push_back(op);
+                }
+            }
+            if (matches.size() == 1) {
+                out = HandlerInfo{true, matches[0], VmCond::E, OperandKind::None};
+                return true;
+            }
+        }
+    }
+
+    if (d_vsp == 16) {
+        // Двойные сдвиги: 3 pop (count, src, dest) + 1 push.
+        bool all_ok = true;
+        for (const Trial& t : trials) {
+            all_ok = all_ok && vip_delta(t) == 1;
+        }
+        if (all_ok) {
+            std::vector<VmOp> matches;
+            for (VmOp op : {VmOp::Shld64, VmOp::Shrd64}) {
+                bool ok = true;
+                for (const Trial& t : trials) {
+                    const std::uint64_t count = t.in.stack[0] & 63;
+                    const std::uint64_t src = t.in.stack[1];
+                    const std::uint64_t dest = t.in.stack[2];
+                    std::uint64_t expected = dest;
+                    if (count != 0) {
+                        expected = (op == VmOp::Shld64) ? ((dest << count) | (src >> (64 - count)))
+                                                        : ((dest >> count) | (src << (64 - count)));
+                    }
+                    if (t.final_stack[0] != expected) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    matches.push_back(op);
+                }
+            }
+            if (matches.size() == 1) {
+                out = HandlerInfo{true, matches[0], VmCond::E, OperandKind::None};
+                return true;
+            }
+            if (matches.size() > 1) {
+                if (error != nullptr) {
+                    *error = "неоднозначная классификация Shld/Shrd для " + hex64(handler_va);
+                }
+                return false;
+            }
         }
     }
 

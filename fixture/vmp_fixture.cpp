@@ -258,6 +258,39 @@ struct Asm {
         u8(static_cast<std::uint8_t>(imm));
     }
 
+    void div_r(int reg, int size, bool is_signed) {
+        rex(size == 8, false, false, reg >= 8);
+        u8(0xF7);
+        modrm3(is_signed ? 7 : 6, reg);
+    }
+
+    void cqo() {
+        u8(0x48);
+        u8(0x99);
+    }
+
+    void shld_cl(int dst, int src, int size) {
+        rex(size == 8, src >= 8, false, dst >= 8);
+        u8(0x0F);
+        u8(0xA5);
+        modrm3(src, dst);
+    }
+
+    void shrd_cl(int dst, int src, int size) {
+        rex(size == 8, src >= 8, false, dst >= 8);
+        u8(0x0F);
+        u8(0xAD);
+        modrm3(src, dst);
+    }
+
+    void jmp_reg(int reg) {
+        if (reg >= 8) {
+            u8(0x41);
+        }
+        u8(0xFF);
+        modrm3(4, reg);
+    }
+
     void xchg_rr(int a, int b, int size) {
         rex(size == 8, a >= 8, false, b >= 8);
         u8(0x87);
@@ -506,10 +539,16 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
     const std::int32_t flags_off = static_cast<std::int32_t>(ctx.flags_slot * 8);
 
     std::vector<int> pool = ctx.scratch;
-    if (spec.op == VmOp::Shl64 || spec.op == VmOp::Shr64) {
+    if (spec.op == VmOp::Shl64 || spec.op == VmOp::Shr64 || spec.op == VmOp::Shld64 || spec.op == VmOp::Shrd64) {
         // Сдвиг использует CL; временные регистры не должны пересекаться с RCX,
         // иначе mov ecx / pop rcx затрут сохраняемое значение.
         pool.erase(std::remove(pool.begin(), pool.end(), REG_RCX), pool.end());
+    }
+    if (spec.op == VmOp::Div64 || spec.op == VmOp::Idiv64) {
+        // Деление использует RAX/RDX; они сохраняются на стеке, а временные
+        // регистры не должны с ними пересекаться.
+        pool.erase(std::remove(pool.begin(), pool.end(), REG_RAX), pool.end());
+        pool.erase(std::remove(pool.begin(), pool.end(), REG_RDX), pool.end());
     }
     for (std::size_t i = pool.size(); i > 1; --i) {
         const std::size_t j = static_cast<std::size_t>(rng.below(i));
@@ -636,6 +675,48 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
             advance_vip(1);
             break;
         }
+        case VmOp::Shld64:
+        case VmOp::Shrd64: {
+            pop_value(t1);  // count (S0)
+            pop_value(t2);  // src (S1)
+            pop_value(t3);  // dest (S2)
+            a.push_r(REG_RCX);
+            a.mov_rr(REG_RCX, t1, 4);
+            if (spec.op == VmOp::Shld64) {
+                a.shld_cl(t3, t2, 8);
+            } else {
+                a.shrd_cl(t3, t2, 8);
+            }
+            a.pushfq();
+            a.pop_r(t1);
+            a.pop_r(REG_RCX);
+            push_value(t3);
+            a.mov_mr(C, -1, 0, flags_off, t1, 8);
+            advance_vip(1);
+            break;
+        }
+        case VmOp::Div64:
+        case VmOp::Idiv64: {
+            pop_value(t1);  // делимое (S0)
+            pop_value(t2);  // делитель (S1)
+            a.push_r(REG_RAX);
+            a.push_r(REG_RDX);
+            a.mov_rr(REG_RAX, t1, 8);
+            if (spec.op == VmOp::Div64) {
+                a.alu_rr(6, REG_RDX, REG_RDX, 4);  // xor edx, edx
+            } else {
+                a.cqo();
+            }
+            a.div_r(t2, 8, spec.op == VmOp::Idiv64);
+            a.mov_rr(t3, REG_RAX, 8);  // частное
+            a.mov_rr(t1, REG_RDX, 8);  // остаток
+            a.pop_r(REG_RDX);
+            a.pop_r(REG_RAX);
+            push_value(t1);  // остаток (ниже)
+            push_value(t3);  // частное (вершина)
+            advance_vip(1);
+            break;
+        }
         case VmOp::ReadMem64: {
             pop_value(t1);
             a.mov_rm(t2, t1, -1, 0, 0, 8);
@@ -709,7 +790,7 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
     a.jmp_abs(ctx.dispatcher_va);
 }
 
-Asm emit_dispatcher(std::uint64_t va, const RoleSet& roles, int key_rotation, int ds, int dt) {
+Asm emit_dispatcher(std::uint64_t va, const RoleSet& roles, int key_rotation, int ds, int dt, int style) {
     Asm a(va);
     a.movzx_r32_m8(ds, roles.vip, -1, 0, 0);   // ds = *(uint8*)vip
     a.mov_rr(dt, ds, 4);                        // dt = ds
@@ -717,7 +798,12 @@ Asm emit_dispatcher(std::uint64_t va, const RoleSet& roles, int key_rotation, in
     a.alu_ri(4, dt, 63, 4);                     // dt &= 63
     a.rol_ri(roles.key, key_rotation, 8);       // key = rol64(key, rot)
     a.alu_rr(6, roles.key, ds, 8);              // key ^= ds
-    a.jmp_mem_sib(roles.table, dt, 3, 0);       // jmp [table + dt*8]
+    if (style == 0) {
+        a.jmp_mem_sib(roles.table, dt, 3, 0);   // jmp [table + dt*8]
+    } else {
+        a.mov_rm(ds, roles.table, dt, 3, 0, 8); // ds = [table + dt*8]
+        a.jmp_reg(ds);                          // jmp ds
+    }
     return a;
 }
 
@@ -803,8 +889,9 @@ std::vector<SemSpec> build_semantic_pool() {
     static const VmOp kBaseOps[] = {
         VmOp::PushImm64, VmOp::PushImm32, VmOp::PushReg64, VmOp::PushReg32, VmOp::PopReg64, VmOp::PopReg32,
         VmOp::Add64,     VmOp::Add32,     VmOp::Nor64,     VmOp::Nor32,     VmOp::Nand64,  VmOp::Shl64,
-        VmOp::Shr64,     VmOp::Mul64,     VmOp::ReadMem64, VmOp::WriteMem64, VmOp::PushVSP, VmOp::PopVSP,
-        VmOp::PushFlags, VmOp::PopFlags,  VmOp::Jmp,       VmOp::VmExit};
+        VmOp::Shr64,     VmOp::Mul64,     VmOp::Div64,     VmOp::Idiv64,    VmOp::Shld64,  VmOp::Shrd64,
+        VmOp::ReadMem64, VmOp::WriteMem64, VmOp::PushVSP,  VmOp::PopVSP,    VmOp::PushFlags, VmOp::PopFlags,
+        VmOp::Jmp,       VmOp::VmExit};
     std::vector<SemSpec> pool;
     for (VmOp op : kBaseOps) {
         pool.push_back(SemSpec{op, VmCond::E});
@@ -898,6 +985,8 @@ FixtureImage generate_fixture(std::uint64_t seed) {
     };
 
     image.key_rotation = static_cast<int>(1 + rng.below(63));
+    // Чётные seed'ы используют диспетчер jmp reg, нечётные — jmp [table+idx*8].
+    image.dispatcher_style = (seed % 2 == 0) ? 1 : 0;
     image.initial_key = rng.next() | 1ull;
 
     // --- Таблица семантик: 64 входа, каждая семантика встречается хотя бы раз ---
@@ -961,6 +1050,26 @@ FixtureImage generate_fixture(std::uint64_t seed) {
             simple(VmOp::Mul64),
             push_imm64(0x0F0F0F0F0F0F0F0Full),
             simple(VmOp::Nand64),
+            push_imm64(7),
+            push_imm64(100000),
+            simple(VmOp::Div64),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R8)),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R9)),
+            push_imm64(7),
+            push_imm64(static_cast<std::uint64_t>(static_cast<std::int64_t>(-100))),
+            simple(VmOp::Idiv64),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R10)),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R11)),
+            push_imm64(0x0123456789ABCDEFull),
+            push_imm64(0x00FF00FF00FF00FFull),
+            push_imm64(8),
+            simple(VmOp::Shld64),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R12)),
+            push_imm64(0x0123456789ABCDEFull),
+            push_imm64(0x00FF00FF00FF00FFull),
+            push_imm64(8),
+            simple(VmOp::Shrd64),
+            reg_insn(VmOp::PopReg64, slot_of(REG_R13)),
             reg_insn(VmOp::PopReg64, slot_of(REG_RAX)),
             simple(VmOp::PushVSP),
             simple(VmOp::PopVSP),
@@ -1138,7 +1247,8 @@ FixtureImage generate_fixture(std::uint64_t seed) {
                                                        image.initial_key, scratch[2]);
     std::uint64_t cursor = kVmEntryRva + vm_entry_asm.out.size();
     const std::uint64_t dispatcher_rva = align_up(cursor, 16);
-    const Asm dispatcher_asm = emit_dispatcher(kImageBase + dispatcher_rva, roles, image.key_rotation, scratch[0], scratch[1]);
+    const Asm dispatcher_asm = emit_dispatcher(kImageBase + dispatcher_rva, roles, image.key_rotation, scratch[0], scratch[1],
+                                               image.dispatcher_style);
     cursor = align_up(dispatcher_rva + dispatcher_asm.out.size(), 16);
     emit_ctx.dispatcher_va = kImageBase + dispatcher_rva;
     vm_entry_asm.patch_rel32(vm_entry_jmp_pos, kImageBase + dispatcher_rva);

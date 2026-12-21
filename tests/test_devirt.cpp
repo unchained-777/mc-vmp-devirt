@@ -115,8 +115,12 @@ void check_lift(std::uint64_t seed, const FixtureEntryTruth& truth, const Lifted
 }  // namespace
 
 int main() {
+    bool saw_style[2] = {false, false};
     for (std::uint64_t seed = 1; seed <= 20; ++seed) {
         const FixtureImage fixture = generate_fixture(seed);
+        if (fixture.dispatcher_style >= 0 && fixture.dispatcher_style < 2) {
+            saw_style[fixture.dispatcher_style] = true;
+        }
         PeImage pe;
         std::string error;
         if (!pe.parse(fixture.file, &error)) {
@@ -228,6 +232,9 @@ int main() {
                 std::printf("%s\n", listing.c_str());
             }
         }
+    }
+    if (!saw_style[0] || !saw_style[1]) {
+        fail(0, "тесты не покрыли оба варианта диспетчера (jmp [table+idx*8] и jmp reg)");
     }
     if (g_failures == 0) {
         std::printf("all devirt tests passed\n");
