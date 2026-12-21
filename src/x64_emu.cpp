@@ -376,6 +376,164 @@ void mul64_wide(std::uint64_t a, std::uint64_t b, std::uint64_t& lo, std::uint64
     hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
 }
 
+// Деление 128-битного (hi:lo) на 64-битное; false при делителе 0 или переполнении.
+bool divmod128(std::uint64_t hi, std::uint64_t lo, std::uint64_t divisor, std::uint64_t& quot,
+               std::uint64_t& rem) {
+    if (divisor == 0 || hi >= divisor) {
+        return false;
+    }
+    std::uint64_t q = 0;
+    std::uint64_t r = 0;
+    for (int i = 127; i >= 0; --i) {
+        const std::uint64_t bit = (i >= 64) ? ((hi >> (i - 64)) & 1ull) : ((lo >> i) & 1ull);
+        const bool carry = (r >> 63) != 0;
+        r = (r << 1) | bit;
+        if (carry || r >= divisor) {
+            r -= divisor;
+            q = (q << 1) | 1ull;
+        } else {
+            q <<= 1;
+        }
+    }
+    quot = q;
+    rem = r;
+    return true;
+}
+
+bool divide128_signed(std::uint64_t hi, std::uint64_t lo, std::int64_t divisor_in, std::uint64_t& quot,
+                      std::uint64_t& rem) {
+    if (divisor_in == 0) {
+        return false;
+    }
+    const bool dividend_neg = (hi >> 63) != 0;
+    const bool divisor_neg = divisor_in < 0;
+    std::uint64_t abs_hi = hi;
+    std::uint64_t abs_lo = lo;
+    if (dividend_neg) {
+        abs_lo = ~abs_lo + 1;
+        abs_hi = ~abs_hi + (abs_lo == 0 ? 1 : 0);
+    }
+    const std::uint64_t abs_div = divisor_neg ? (0ull - static_cast<std::uint64_t>(divisor_in))
+                                              : static_cast<std::uint64_t>(divisor_in);
+    std::uint64_t q = 0;
+    std::uint64_t r = 0;
+    if (!divmod128(abs_hi, abs_lo, abs_div, q, r)) {
+        return false;
+    }
+    const bool q_neg = dividend_neg != divisor_neg;
+    if (!q_neg && q > 0x7FFFFFFFFFFFFFFFull) {
+        return false;
+    }
+    if (q_neg && q > 0x8000000000000000ull) {
+        return false;
+    }
+    if (q_neg) {
+        q = 0ull - q;
+    }
+    if (dividend_neg) {
+        r = 0ull - r;
+    }
+    quot = q;
+    rem = r;
+    return true;
+}
+
+std::uint64_t apply_double_shift(Registers& regs, bool right, int size, std::uint64_t dest,
+                                 std::uint64_t src, std::uint64_t count) {
+    const std::uint64_t mask = mask_for(size);
+    const int bits = size * 8;
+    const unsigned shift_mask = (size == 8) ? 63u : 31u;
+    const unsigned cnt = static_cast<unsigned>(count) & shift_mask;
+    dest &= mask;
+    src &= mask;
+    if (cnt == 0) {
+        return dest;
+    }
+    const unsigned c = cnt % static_cast<unsigned>(bits);
+    std::uint64_t res = dest;
+    bool cf = false;
+    bool of = false;
+    if (!right) {
+        if (c == 0) {
+            cf = (dest & 1) != 0;
+        } else {
+            cf = ((dest >> (bits - c)) & 1) != 0;
+            res = ((dest << c) | (src >> (bits - c))) & mask;
+        }
+    } else {
+        if (c == 0) {
+            cf = ((dest >> (bits - 1)) & 1) != 0;
+        } else {
+            cf = ((dest >> (c - 1)) & 1) != 0;
+            res = ((dest >> c) | (src << (bits - c))) & mask;
+        }
+    }
+    if (cnt == 1) {
+        of = (((res >> (bits - 1)) & 1) ^ ((dest >> (bits - 1)) & 1)) != 0;
+    }
+    std::uint64_t f = regs.rflags & ~(kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF | kFlagOF);
+    if (cf) {
+        f |= kFlagCF;
+    }
+    if (of) {
+        f |= kFlagOF;
+    }
+    if (res == 0) {
+        f |= kFlagZF;
+    }
+    if ((res & (1ull << (bits - 1))) != 0) {
+        f |= kFlagSF;
+    }
+    if (parity_even(static_cast<std::uint8_t>(res & 0xFF))) {
+        f |= kFlagPF;
+    }
+    regs.rflags = f | 0x2;
+    return res;
+}
+
+std::uint64_t apply_rotate_carry(Registers& regs, bool right, int size, std::uint64_t value,
+                                 std::uint64_t count) {
+    const std::uint64_t mask = mask_for(size);
+    const int bits = size * 8;
+    const unsigned shift_mask = (size == 8) ? 63u : 31u;
+    const unsigned cnt = static_cast<unsigned>(count) & shift_mask;
+    std::uint64_t v = value & mask;
+    if (cnt == 0) {
+        return v;
+    }
+    bool cf = (regs.rflags & kFlagCF) != 0;
+    const unsigned steps = cnt % static_cast<unsigned>(bits + 1);
+    for (unsigned i = 0; i < steps; ++i) {
+        if (!right) {
+            const bool new_cf = ((v >> (bits - 1)) & 1) != 0;
+            v = ((v << 1) | (cf ? 1ull : 0ull)) & mask;
+            cf = new_cf;
+        } else {
+            const bool new_cf = (v & 1) != 0;
+            v = (v >> 1) | (cf ? (1ull << (bits - 1)) : 0ull);
+            cf = new_cf;
+        }
+    }
+    std::uint64_t f = regs.rflags & ~(kFlagCF | kFlagOF);
+    if (cf) {
+        f |= kFlagCF;
+    }
+    if (cnt == 1) {
+        const bool msb = ((v >> (bits - 1)) & 1) != 0;
+        bool of = false;
+        if (!right) {
+            of = msb != cf;
+        } else {
+            of = msb ^ (((v >> (bits - 2)) & 1) != 0);
+        }
+        if (of) {
+            f |= kFlagOF;
+        }
+    }
+    regs.rflags = f | 0x2;
+    return v;
+}
+
 // ---------------------------------------------------------------------------
 // Декодер инструкций
 // ---------------------------------------------------------------------------
@@ -1047,6 +1205,30 @@ bool Emulator::step() {
             regs.rflags = (value & kEmulatedFlagMask) | 0x2;
             return true;
         }
+        case 0x9E: {  // sahf: AH -> CF/PF/AF/ZF/SF
+            finish();
+            const std::uint64_t ah = (regs.gpr[REG_RAX] >> 8) & 0xFFull;
+            std::uint64_t f = regs.rflags & ~(kFlagCF | kFlagPF | kFlagAF | kFlagZF | kFlagSF);
+            if (ah & 0x01) f |= kFlagCF;
+            if (ah & 0x04) f |= kFlagPF;
+            if (ah & 0x10) f |= kFlagAF;
+            if (ah & 0x40) f |= kFlagZF;
+            if (ah & 0x80) f |= kFlagSF;
+            regs.rflags = f | 0x2;
+            return true;
+        }
+        case 0x9F: {  // lahf: CF/PF/AF/ZF/SF -> AH
+            finish();
+            const std::uint64_t f = regs.rflags;
+            std::uint64_t ah = 0x02;
+            if (f & kFlagCF) ah |= 0x01;
+            if (f & kFlagPF) ah |= 0x04;
+            if (f & kFlagAF) ah |= 0x10;
+            if (f & kFlagZF) ah |= 0x40;
+            if (f & kFlagSF) ah |= 0x80;
+            regs.gpr[REG_RAX] = (regs.gpr[REG_RAX] & ~0xFF00ull) | (ah << 8);
+            return true;
+        }
         // --- test al/AX, imm ---
         case 0xA8:
         case 0xA9: {
@@ -1117,11 +1299,10 @@ bool Emulator::step() {
             }
             const std::uint64_t next_rip = finish();
             const int op = m.reg & 7;
-            if (op == 2 || op == 3) {
-                return unsupported("RCL/RCR");
-            }
             const std::uint64_t value = d.read_rm(m, size, next_rip);
-            const std::uint64_t res = apply_shift(regs, op, size, value, count);
+            const std::uint64_t res = (op == 2 || op == 3)
+                                          ? apply_rotate_carry(regs, op == 3, size, value, count)
+                                          : apply_shift(regs, op, size, value, count);
             d.write_rm(m, size, next_rip, res);
             return true;
         }
@@ -1290,8 +1471,120 @@ bool Emulator::step() {
                     }
                     return true;
                 }
-                default:
-                    return unsupported("mul/div group3 /6,/7");
+                default: {  // /6 div, /7 idiv
+                    // Деление на 0 и переполнение не прерывают эмуляцию: результат
+                    // обнуляется (удобно при зондировании обработчиков мусорными входами).
+                    const bool is_signed = sub == 7;
+                    std::uint64_t q = 0;
+                    std::uint64_t r = 0;
+                    if (size == 1) {
+                        const std::uint64_t ax = regs.gpr[REG_RAX] & 0xFFFFull;
+                        const std::uint64_t divisor = value & 0xFFull;
+                        bool ok = false;
+                        if (divisor != 0) {
+                            if (!is_signed) {
+                                q = ax / divisor;
+                                r = ax % divisor;
+                                ok = q <= 0xFFull;
+                            } else {
+                                const std::int64_t a = static_cast<std::int16_t>(ax);
+                                const std::int64_t b = static_cast<std::int8_t>(divisor & 0xFF);
+                                if (b != 0) {
+                                    const std::int64_t qq = a / b;
+                                    const std::int64_t rr = a % b;
+                                    if (qq >= -128 && qq <= 127) {
+                                        q = static_cast<std::uint64_t>(qq);
+                                        r = static_cast<std::uint64_t>(rr);
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!ok) {
+                            q = 0;
+                            r = 0;
+                        }
+                        regs.gpr[REG_RAX] = (regs.gpr[REG_RAX] & ~0xFFFFull) | ((r & 0xFFull) << 8) | (q & 0xFFull);
+                    } else if (size == 2) {
+                        const std::uint64_t ax = regs.gpr[REG_RAX] & 0xFFFFull;
+                        const std::uint64_t dx = regs.gpr[REG_RDX] & 0xFFFFull;
+                        const std::uint64_t dvd = (dx << 16) | ax;
+                        const std::uint64_t divisor = value & 0xFFFFull;
+                        bool ok = false;
+                        if (divisor != 0) {
+                            if (!is_signed) {
+                                q = dvd / divisor;
+                                r = dvd % divisor;
+                                ok = q <= 0xFFFFull;
+                            } else {
+                                const std::int64_t a = static_cast<std::int32_t>(dvd);
+                                const std::int64_t b = static_cast<std::int16_t>(divisor);
+                                if (!(a == 0x80000000LL && b == -1)) {
+                                    const std::int64_t qq = a / b;
+                                    const std::int64_t rr = a % b;
+                                    if (qq >= -32768 && qq <= 32767) {
+                                        q = static_cast<std::uint64_t>(qq);
+                                        r = static_cast<std::uint64_t>(rr);
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!ok) {
+                            q = 0;
+                            r = 0;
+                        }
+                        d.set_reg(REG_RAX, 2, q);
+                        d.set_reg(REG_RDX, 2, r);
+                    } else if (size == 4) {
+                        const std::uint64_t lo = regs.gpr[REG_RAX] & 0xFFFFFFFFull;
+                        const std::uint64_t hi = regs.gpr[REG_RDX] & 0xFFFFFFFFull;
+                        const std::uint64_t dvd = (hi << 32) | lo;
+                        const std::uint64_t divisor = value & 0xFFFFFFFFull;
+                        bool ok = false;
+                        if (divisor != 0) {
+                            if (!is_signed) {
+                                q = dvd / divisor;
+                                r = dvd % divisor;
+                                ok = q <= 0xFFFFFFFFull;
+                            } else {
+                                const std::int64_t a = static_cast<std::int64_t>(dvd);
+                                const std::int64_t b = static_cast<std::int32_t>(divisor);
+                                if (!(a == INT64_MIN && b == -1)) {
+                                    const std::int64_t qq = a / b;
+                                    const std::int64_t rr = a % b;
+                                    if (qq >= -2147483648LL && qq <= 2147483647LL) {
+                                        q = static_cast<std::uint64_t>(qq);
+                                        r = static_cast<std::uint64_t>(rr);
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!ok) {
+                            q = 0;
+                            r = 0;
+                        }
+                        regs.gpr[REG_RAX] = q & 0xFFFFFFFFull;
+                        regs.gpr[REG_RDX] = r & 0xFFFFFFFFull;
+                    } else {
+                        const std::uint64_t hi = regs.gpr[REG_RDX];
+                        const std::uint64_t lo = regs.gpr[REG_RAX];
+                        bool ok = false;
+                        if (!is_signed) {
+                            ok = divmod128(hi, lo, value, q, r);
+                        } else {
+                            ok = divide128_signed(hi, lo, static_cast<std::int64_t>(value), q, r);
+                        }
+                        if (!ok) {
+                            q = 0;
+                            r = 0;
+                        }
+                        regs.gpr[REG_RAX] = q;
+                        regs.gpr[REG_RDX] = r;
+                    }
+                    return true;
+                }
             }
         }
         // --- flags ---
@@ -1397,6 +1690,49 @@ bool Emulator::step() {
                     finish();
                     fail(EmuStop::Reason::Halt, "ud2");
                     return false;
+                case 0xA4:
+                case 0xA5:
+                case 0xAC:
+                case 0xAD: {  // shld / shrd r/m, r, imm8|CL
+                    const bool right = (op2 == 0xAC || op2 == 0xAD);
+                    const bool by_cl = (op2 == 0xA5 || op2 == 0xAD);
+                    const int size = d.opsize;
+                    const Decoder::ModRM m = d.decode_modrm();
+                    const std::uint64_t count = by_cl ? (regs.gpr[REG_RCX] & 0xFFull) : d.fetch_u(1);
+                    const std::uint64_t next_rip = finish();
+                    const std::uint64_t dest = d.read_rm(m, size, next_rip);
+                    const std::uint64_t src = d.get_reg(m.reg, size);
+                    const std::uint64_t res = apply_double_shift(regs, right, size, dest, src, count);
+                    d.write_rm(m, size, next_rip, res);
+                    return true;
+                }
+                case 0xB0:
+                case 0xB1: {  // cmpxchg r/m, r
+                    const int size = op2 == 0xB0 ? 1 : d.opsize;
+                    const Decoder::ModRM m = d.decode_modrm();
+                    const std::uint64_t next_rip = finish();
+                    const std::uint64_t acc = d.get_reg(REG_RAX, size);
+                    const std::uint64_t dst = d.read_rm(m, size, next_rip);
+                    apply_alu(regs, ALU_CMP, size, acc, dst);
+                    if (acc == (dst & mask_for(size))) {
+                        d.write_rm(m, size, next_rip, d.get_reg(m.reg, size));
+                    } else {
+                        d.set_reg(REG_RAX, size, dst);
+                    }
+                    return true;
+                }
+                case 0xC0:
+                case 0xC1: {  // xadd r/m, r
+                    const int size = op2 == 0xC0 ? 1 : d.opsize;
+                    const Decoder::ModRM m = d.decode_modrm();
+                    const std::uint64_t next_rip = finish();
+                    const std::uint64_t dst = d.read_rm(m, size, next_rip);
+                    const std::uint64_t src = d.get_reg(m.reg, size);
+                    const std::uint64_t sum = apply_alu(regs, ALU_ADD, size, dst, src);
+                    d.write_rm(m, size, next_rip, sum);
+                    d.set_reg(m.reg, size, dst);
+                    return true;
+                }
                 case 0xAF: {  // imul r, r/m
                     const int size = d.opsize;
                     const Decoder::ModRM m = d.decode_modrm();

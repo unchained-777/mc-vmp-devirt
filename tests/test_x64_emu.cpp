@@ -252,6 +252,136 @@ void test_unsupported_and_limit() {
     expect(limited.reason == EmuStop::Reason::Limit && limited.steps == 50, "лимит шагов останавливает цикл");
 }
 
+void test_div_idiv() {
+    Harness h;
+    // mov rax, 100; mov rcx, 7; xor edx, edx; div rcx; ret
+    h.load({0x48, 0xC7, 0xC0, 0x64, 0x00, 0x00, 0x00,
+            0x48, 0xC7, 0xC1, 0x07, 0x00, 0x00, 0x00,
+            0x31, 0xD2,
+            0x48, 0xF7, 0xF1,
+            0xC3});
+    h.run();
+    expect_eq_u64(h.emu.regs.gpr[REG_RAX], 14, "div r64: частное 100/7");
+    expect_eq_u64(h.emu.regs.gpr[REG_RDX], 2, "div r64: остаток 100%7");
+
+    Harness wide;
+    // xor eax, eax; push 1; pop rdx; push 3; pop rcx; div rcx; ret  (2^64 / 3)
+    wide.load({0x31, 0xC0, 0x6A, 0x01, 0x5A, 0x6A, 0x03, 0x59, 0x48, 0xF7, 0xF1, 0xC3});
+    wide.run();
+    expect_eq_u64(wide.emu.regs.gpr[REG_RAX], 0x5555555555555555ull, "div r64: 128-битное делимое 2^64/3");
+    expect_eq_u64(wide.emu.regs.gpr[REG_RDX], 1, "div r64: остаток 2^64%3");
+
+    Harness sig;
+    // mov rax, -100; mov rcx, 7; cqo; idiv rcx; ret
+    sig.load({0x48, 0xB8, 0x9C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+              0x48, 0xC7, 0xC1, 0x07, 0x00, 0x00, 0x00,
+              0x48, 0x99,
+              0x48, 0xF7, 0xF9,
+              0xC3});
+    sig.run();
+    expect_eq_u64(sig.emu.regs.gpr[REG_RAX], static_cast<std::uint64_t>(-14), "idiv r64: -100/7 = -14");
+    expect_eq_u64(sig.emu.regs.gpr[REG_RDX], static_cast<std::uint64_t>(-2), "idiv r64: остаток -2");
+
+    Harness d32;
+    // mov rax, 100; mov rcx, 7; xor edx, edx; div ecx (F7 F1); ret
+    d32.load({0x48, 0xC7, 0xC0, 0x64, 0x00, 0x00, 0x00,
+              0x48, 0xC7, 0xC1, 0x07, 0x00, 0x00, 0x00,
+              0x31, 0xD2,
+              0xF7, 0xF1,
+              0xC3});
+    d32.run();
+    expect_eq_u64(d32.emu.regs.gpr[REG_RAX], 14, "div r32: частное");
+    expect_eq_u64(d32.emu.regs.gpr[REG_RDX], 2, "div r32: остаток");
+
+    Harness zero;
+    // mov rax, 5; xor ecx, ecx; xor edx, edx; div rcx; ret -> определённый 0/0
+    zero.load({0x6A, 0x05, 0x58, 0x31, 0xC9, 0x31, 0xD2, 0x48, 0xF7, 0xF1, 0xC3});
+    const EmuStop stop = zero.run();
+    expect(stop.reason == EmuStop::Reason::Ret, "div на 0 не прерывает эмуляцию");
+    expect_eq_u64(zero.emu.regs.gpr[REG_RAX], 0, "div на 0: частное 0");
+    expect_eq_u64(zero.emu.regs.gpr[REG_RDX], 0, "div на 0: остаток 0");
+}
+
+void test_shld_shrd() {
+    Harness h;
+    // mov rax, 0x0123456789ABCDEF; mov rbx, 0xF0FF00FF00FF00FF; mov rcx, 8;
+    // shld rax, rbx, cl; mov rdx, rax; shrd rax, rbx, cl; ret
+    h.load({0x48, 0xB8, 0xEF, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01,
+            0x48, 0xBB, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0xF0,
+            0x48, 0xC7, 0xC1, 0x08, 0x00, 0x00, 0x00,
+            0x48, 0x0F, 0xA5, 0xD8,
+            0x48, 0x89, 0xC2,
+            0x48, 0x0F, 0xAD, 0xD8,
+            0xC3});
+    h.run();
+    expect_eq_u64(h.emu.regs.gpr[REG_RDX], 0x23456789ABCDEFF0ull, "shld rax, rbx, 8");
+    expect_eq_u64(h.emu.regs.gpr[REG_RAX], 0xFF23456789ABCDEFull, "shrd rax, rbx, 8");
+}
+
+void test_rcl_rcr_lahf_sahf() {
+    Harness h;
+    // mov rax, 0x8000000000000000; stc; rcl rax, 1; ret
+    h.load({0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0xF9,
+            0x48, 0xD1, 0xD0,
+            0xC3});
+    h.run();
+    expect_eq_u64(h.emu.regs.gpr[REG_RAX], 1, "rcl rax, 1 с CF=1");
+    expect((h.emu.regs.rflags & kFlagCF) != 0, "rcl: CF = старый старший бит");
+
+    Harness h2;
+    // mov eax, 1; stc; rcr eax, 1 (D1 D8); ret
+    h2.load({0xB8, 0x01, 0x00, 0x00, 0x00, 0xF9, 0xD1, 0xD8, 0xC3});
+    h2.run();
+    expect_eq_u64(h2.emu.regs.gpr[REG_RAX], 0x80000000ull, "rcr eax, 1 с CF=1");
+
+    Harness h3;
+    // mov rax, 0x4100; sahf; lahf; pushfq; pop rcx; ret
+    h3.load({0x48, 0xC7, 0xC0, 0x00, 0x41, 0x00, 0x00, 0x9E, 0x9F, 0x9C, 0x59, 0xC3});
+    h3.run();
+    expect_eq_u64(h3.emu.regs.gpr[REG_RCX], 0x43, "sahf: AH=0x41 -> CF|ZF");
+    expect_eq_u64(h3.emu.regs.gpr[REG_RAX] & 0xFF00ull, 0x4300ull, "lahf: флаги -> AH (CF|ZF|bit1)");
+}
+
+void test_cmpxchg_xadd() {
+    Harness h;
+    h.emu.regs.gpr[REG_RBX] = kData;
+    h.emu.mem.write(kData, 8, 0x1111);
+    // mov rax, 0x1111; mov rcx, 0x2222; mov rdx, 0x1111; mov [rbx], rdx; cmpxchg [rbx], rcx; ret
+    h.load({0x48, 0xC7, 0xC0, 0x11, 0x11, 0x00, 0x00,
+            0x48, 0xC7, 0xC1, 0x22, 0x22, 0x00, 0x00,
+            0x48, 0xC7, 0xC2, 0x11, 0x11, 0x00, 0x00,
+            0x48, 0x89, 0x13,
+            0x48, 0x0F, 0xB1, 0x0B,
+            0xC3});
+    h.run();
+    expect((h.emu.regs.rflags & kFlagZF) != 0, "cmpxchg: ZF=1 при равенстве");
+    expect_eq_u64(h.emu.mem.peek(kData, 8), 0x2222, "cmpxchg: запись нового значения");
+    expect_eq_u64(h.emu.regs.gpr[REG_RAX], 0x1111, "cmpxchg: аккумулятор не изменился");
+
+    Harness h2;
+    h2.emu.regs.gpr[REG_RBX] = kData;
+    h2.emu.mem.write(kData, 8, 0x1111);
+    // mov rax, 0x9999; mov rcx, 0x2222; cmpxchg [rbx], rcx; ret
+    h2.load({0x48, 0xC7, 0xC0, 0x99, 0x99, 0x00, 0x00,
+             0x48, 0xC7, 0xC1, 0x22, 0x22, 0x00, 0x00,
+             0x48, 0x0F, 0xB1, 0x0B,
+             0xC3});
+    h2.run();
+    expect((h2.emu.regs.rflags & kFlagZF) == 0, "cmpxchg: ZF=0 при неравенстве");
+    expect_eq_u64(h2.emu.mem.peek(kData, 8), 0x1111, "cmpxchg: память не изменилась");
+    expect_eq_u64(h2.emu.regs.gpr[REG_RAX], 0x1111, "cmpxchg: аккумулятор = старый r/m");
+
+    Harness h3;
+    h3.emu.regs.gpr[REG_RBX] = kData;
+    h3.emu.mem.write(kData, 8, 10);
+    // mov rax, 5; xadd [rbx], rax (48 0F C1 03); ret
+    h3.load({0x6A, 0x05, 0x58, 0x48, 0x0F, 0xC1, 0x03, 0xC3});
+    h3.run();
+    expect_eq_u64(h3.emu.regs.gpr[REG_RAX], 10, "xadd: rax = старое значение");
+    expect_eq_u64(h3.emu.mem.peek(kData, 8), 15, "xadd: память = сумма");
+}
+
 void test_memory_log_and_clone() {
     Harness h;
     h.emu.mem.log_accesses = true;
@@ -291,6 +421,10 @@ int main() {
     test_indirect_jmp_dispatch_info();
     test_direct_call_and_jmp();
     test_unsupported_and_limit();
+    test_div_idiv();
+    test_shld_shrd();
+    test_rcl_rcr_lahf_sahf();
+    test_cmpxchg_xadd();
     test_memory_log_and_clone();
     if (g_failures == 0) {
         std::printf("all x64 emu tests passed\n");
