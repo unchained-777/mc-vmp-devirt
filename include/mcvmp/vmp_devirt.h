@@ -52,7 +52,9 @@ bool is_runtime_section_candidate(const PeImage& pe, const PeSection& section);
 // память разреженная и нулевая). Цепочки ret внутри исполняемых секций образа
 // продолжаются — VMProtect использует ret как вычисляемый переход; остановка
 // происходит на косвенном jmp, переходе вне исполняемых секций, лимите шагов
-// или ошибке эмулятора. Это диагностика кандидатов, а не запуск в Windows.
+// или ошибке эмулятора. При follow_indirect = true косвенные jmp внутри
+// исполняемых секций тоже продолжаются (сквозной прогон VM-цикла обработчиков).
+// Это диагностика кандидатов, а не запуск в Windows.
 enum class StubProbeOutcome {
     Dispatch,      // косвенный jmp в исполняемую секцию образа
     WildTransfer,  // ret/косвенный jmp вне исполняемых секций образа
@@ -65,9 +67,10 @@ struct StubProbeResult {
     bool ran = false;
     StubProbeOutcome outcome = StubProbeOutcome::Error;
     EmuStop::Reason stop_reason = EmuStop::Reason::None;
-    std::uint64_t steps = 0;       // всего исполнено инструкций
-    int chained_rets = 0;          // сколько ret-переходов продолжено внутри образа
-    std::uint64_t target = 0;      // цель последнего ret/косвенного jmp
+    std::uint64_t steps = 0;             // всего исполнено инструкций
+    int chained_rets = 0;                // сколько ret-переходов продолжено внутри образа
+    int chained_indirect_jmps = 0;       // сколько косвенных jmp продолжено (follow_indirect)
+    std::uint64_t target = 0;            // цель последнего ret/косвенного jmp
     std::uint32_t target_rva = 0;  // RVA цели, если она в образе
     bool target_in_image = false;
     bool target_executable = false;
@@ -76,7 +79,8 @@ struct StubProbeResult {
     std::string message;
 };
 
-StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint64_t max_steps = 100000);
+StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint64_t max_steps = 100000,
+                           bool follow_indirect = false);
 
 struct TransitionProbe {
     SectionTransition transition;

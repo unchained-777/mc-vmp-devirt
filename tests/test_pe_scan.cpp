@@ -145,8 +145,10 @@ std::vector<std::uint8_t> build_probe_pe() {
     put(0x1030, {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xFF, 0xE0});  // movabs rax; jmp rax
     put(0x1050, {0x0F, 0x28, 0xC1});  // movaps xmm0, xmm1 (не поддерживается)
     put(0x1060, {0xEB, 0xFE});        // jmp $
+    put(0x1070, {0x48, 0xB8, 0x40, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xE0});  // movabs rax, 0x140002040; jmp rax
     put(0x2010, {0x48, 0xB8, 0x18, 0x20, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xE0});  // movabs rax, 0x140002018; jmp rax
     put(0x2020, {0xCC});
+    put(0x2040, {0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xFF, 0xE0});  // wild jmp
     return file;
 }
 
@@ -304,6 +306,17 @@ int main(int argc, char** argv) {
         expect(r.ran && r.outcome == StubProbeOutcome::Limit && r.stop_reason == EmuStop::Reason::Limit &&
                    r.steps == 25,
                "probe: jmp $ упирается в лимит шагов");
+
+        r = probe_stub(pe, 0x1070, 1000);
+        expect(r.ran && r.outcome == StubProbeOutcome::Dispatch && r.chained_indirect_jmps == 0 &&
+                   r.steps == 2 && r.target_in_image && r.target_rva == 0x2040 && r.target_section == ".code2",
+               "probe: без follow останов на первом косвенном jmp (dispatch)");
+
+        r = probe_stub(pe, 0x1070, 1000, true);
+        expect(r.ran && r.outcome == StubProbeOutcome::WildTransfer &&
+                   r.stop_reason == EmuStop::Reason::IndirectJmp && r.chained_indirect_jmps == 1 &&
+                   r.steps == 4 && r.target == 0x1122334455667788ull && !r.target_in_image,
+               "probe --follow: косвенный jmp внутри образа продолжается до wild jmp");
 
         r = probe_stub(pe, 0x3000, 1000);
         expect(!r.ran && !r.message.empty(), "probe: неисполняемый RVA не запускается");

@@ -119,6 +119,9 @@ ctest --test-dir build -C Release --output-on-failure
 # эмуляционный пробник одного RVA (например, стаба из transitions)
 .\build\mcvmp.exe probe AntiAutistLeak.unpacked.dll 0x13D4C1 --steps 200000
 
+# сквозной прогон: продолжать и косвенные jmp внутри исполняемых секций
+.\build\mcvmp.exe probe AntiAutistLeak.unpacked.dll 0x13D4C1 --steps 100000 --follow
+
 # пробник всех кандидатов transitions со сводкой
 .\build\mcvmp.exe stubs AntiAutistLeak.unpacked.dll --steps 200000
 ```
@@ -241,6 +244,19 @@ VMProtect — 6.9–7.9). На трёх распакованных DLL найд�
 `0x952C2F1EB5E858A2`) не попадают в образ — это либо мусор mutation-кода, либо код,
 которому нужны инициализированные загрузчиком таблицы.
 
+С `--follow` пробник продолжает и косвенные `jmp` внутри исполняемых секций. Для того же
+кандидата AAL `.hnd 0x13D4C1` так исполняется **37 210 инструкций** (173 продолженных
+`ret`, 336 продолженных косвенных `jmp`) и только затем следует `ret` на `0x133E1E5E5`
+вне образа: цикл обработчиков реально эмулируется, но без полного контекста VM уходит
+в сторону. Сквозной прогон вскрыл расхождения эмулятора с CPU, которые исправлены:
+`ROL`/`ROR` сохраняют `SF/ZF/AF/PF` (меняются только `CF` и `OF` при count = 1);
+`pushfq`/`popfq` и обновления флагов держат бит 1 и `IF` (`0x202`); `FF /0` и `/1`
+(`inc`/`dec`) используют 32-битный размер по умолчанию с обнулением верхних 32 бит;
+добавлены строковые инструкции `movs/cmps/stos/lods/scas` с `REP/REPE/REPNE` и учётом
+`DF`. После этого C++-эмулятор и независимый прогон в Unicorn совпадают по RVA на всех
+32 668 шагах, которые успевает выполнить Python-эталон (дальше он упирается в запись
+по адресу `0xFFFFFFFFFFFFFFF8`).
+
 ## Использование как библиотеки
 
 ```cpp
@@ -266,10 +282,13 @@ std::string pseudo_c = mcvmp::lift_to_pseudocode(lifted, profile);
 
 - `src/pe_image.cpp` — переносимый PE32+ парсер (без `windows.h`), проверка границ.
 - `src/x64_emu.cpp` — интерпретатор x86-64: REX/ModRM/SIB/RIP-relative, целочисленные
-  ALU-операции и флаги, сдвиги и rotate (включая rcl/rcr), shld/shrd, mul/imul,
-  div/idiv (включая 128/64), lahf/sahf, xchg, cmpxchg, xadd, movzx/movsx, cmov/setcc,
-  bt, bswap, push/pop, pushfq/popfq, call/ret/jcc/jmp, косвенный `jmp [mem]`/`jmp reg`
-  с метаданными диспетчера, журнал обращений к памяти, копируемое состояние.
+  ALU-операции и флаги, сдвиги и rotate (включая rcl/rcr; ROL/ROR меняют только CF/OF),
+  shld/shrd, mul/imul, div/idiv (включая 128/64), lahf/sahf, xchg, cmpxchg, xadd,
+  movzx/movsx, cmov/setcc, bt, bswap, инкремент/декремент с 32-битным размером по
+  умолчанию и zero-extend (FF /0,/1), строковые `movs/cmps/stos/lods/scas` с
+  `REP/REPE/REPNE` и `DF`, push/pop, pushfq/popfq (бит 1 и IF всегда 1 — `0x202`),
+  call/ret/jcc/jmp, косвенный `jmp [mem]`/`jmp reg` с метаданными диспетчера, журнал
+  обращений к памяти, копируемое состояние.
 - `src/vmp_scan.cpp` (включая `scan_vmp_transitions`), `src/vmp_profile.cpp`,
   `src/vmp_classify.cpp`, `src/vmp_lift.cpp`, `src/vmp_pseudo.cpp`.
 - `src/lzma1.cpp` — компактный декодер сырого LZMA1 (range coder, литералы, совпадения,
@@ -278,7 +297,8 @@ std::string pseudo_c = mcvmp::lift_to_pseudocode(lifted, profile);
   таблицы чанков и props, статическая распаковка и пересборка PE.
 - `src/vmp_probe.cpp` — эмуляционный пробник стабов (`probe_stub`, `probe_transitions`):
   синтетическое окружение, продолжение `ret`-цепочек внутри исполняемых секций образа,
-  классификация остановки (`dispatch` / `wild-transfer` / `limit` / `unsupported` / `error`).
+  опциональное продолжение косвенных `jmp` (`follow_indirect`), классификация остановки
+  (`dispatch` / `wild-transfer` / `limit` / `unsupported` / `error`).
 - `fixture/vmp_fixture.cpp` — генератор синтетического PE: эмиттер машинного кода,
   сборка PE, `vm_entry`/общий диспетчер/64 уникальных обработчика с мутациями,
   байткод с шифрованием опкодов скользящим ключом (`rol64(key, r) ^ enc`) и операндов
@@ -293,9 +313,10 @@ std::string pseudo_c = mcvmp::lift_to_pseudocode(lifted, profile);
 `ctest` запускает три набора:
 
 - `x64_emu` — юнит-тесты интерпретатора (адресация SIB/RIP-relative, флаги, сдвиги,
-  mul/imul, div/idiv всех разрядностей, shld/shrd, rcl/rcr, lahf/sahf, cmpxchg, xadd,
-  movzx/movsx/bswap, косвенный jmp и метаданные диспетчера, клонирование состояния и
-  журнал памяти).
+  mul/imul, div/idiv всех разрядностей, shld/shrd, rcl/rcr, ROL/ROR-флаги,
+  фиксированные бит 1/IF в pushfq/popfq, размеры inc/dec (32/64), строковые инструкции
+  с REP/REPE/REPNE и DF, lahf/sahf, cmpxchg, xadd, movzx/movsx/bswap, косвенный jmp и
+  метаданные диспетчера, клонирование состояния и журнал памяти).
 - `devirt` — 20 seed'ов (оба варианта диспетчера): генерация PE → сканирование
   (2 входа) → профиль (роли, слоты, ключ) → классификация всех 64 обработчиков против
   истины генератора → лифтинг обоих входов (все инструкции и блоки, включая
@@ -306,8 +327,9 @@ std::string pseudo_c = mcvmp::lift_to_pseudocode(lifted, profile);
   переходов `push imm32; call/jmp` (и игнорирование внутрисекционных), классификация
   original/runtime и энтропия секций, эмуляционный пробник стабов (`ret` в 0 →
   `wild-transfer`, продолжение `ret`-цепочки внутри образа до `dispatch`, косвенный
-  `jmp` вне образа, SSE → `unsupported`, лимит шагов, стаб фикстуры доходит до
-  диспатчера), отсутствие ложных срабатываний на собственном исполняемом файле.
+  `jmp` вне образа, продолжение косвенного `jmp` внутри образа с `--follow`,
+  SSE → `unsupported`, лимит шагов, стаб фикстуры доходит до диспатчера), отсутствие
+  ложных срабатываний на собственном исполняемом файле.
 - `unpack` — эталонный вектор LZMA1 (совпадение побайтово, обрезанный поток,
   некорректные props), синтетический packed PE (три virtual-only секции + `.vmp0` с
   props, таблицей и потоком): детект, распаковка, проверка содержимого секций,
@@ -350,7 +372,9 @@ std::string pseudo_c = mcvmp::lift_to_pseudocode(lifted, profile);
   фиксированный стек, разреженная нулевая память, нет TEB/PEB/API и загрузчика
   VMProtect): `wild-transfer` не доказывает, что код мёртв — он может требовать
   инициализированных загрузчиком таблиц или регистров; `dispatch` — лишь кандидат в
-  VM-вход/диспетчер, а не подтверждённый профиль VM.
+  VM-вход/диспетчер, а не подтверждённый профиль VM; `--follow` без реального контекста
+  VM рано или поздно уводит поток в сторону (`wild-transfer`/`limit`), что не является
+  ошибкой эмулятора само по себе.
 
 ## Лицензия
 

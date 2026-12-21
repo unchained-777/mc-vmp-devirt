@@ -41,7 +41,8 @@ void fill_target(StubProbeResult& result, const PeImage& pe, std::uint64_t targe
 
 }  // namespace
 
-StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint64_t max_steps) {
+StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint64_t max_steps,
+                           bool follow_indirect) {
     StubProbeResult result;
     if (max_steps == 0) {
         result.message = "лимит шагов равен нулю";
@@ -86,6 +87,11 @@ StubProbeResult probe_stub(const PeImage& pe, std::uint32_t start_rva, std::uint
         if (stop.reason == EmuStop::Reason::IndirectJmp) {
             const TargetLocation location = locate_target(pe, stop.target);
             fill_target(result, pe, stop.target);
+            if (follow_indirect && location.in_image && location.executable) {
+                ++result.chained_indirect_jmps;
+                emu.regs.rip = stop.target;
+                continue;
+            }
             result.outcome = (location.in_image && location.executable) ? StubProbeOutcome::Dispatch
                                                                         : StubProbeOutcome::WildTransfer;
             result.stop_reason = stop.reason;

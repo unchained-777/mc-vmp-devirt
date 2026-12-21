@@ -33,9 +33,10 @@ void print_usage() {
         "      кандидаты VMProtect-стабов: push imm32; call/jmp в другую исполняемую секцию\n"
         "  mcvmp sections <file>\n"
         "      карта секций: флаги, энтропия, original/runtime-кандидат, virtual-only\n"
-        "  mcvmp probe <file> <rva> [--steps N]\n"
+        "  mcvmp probe <file> <rva> [--steps N] [--follow]\n"
         "      эмуляционный пробник кода с RVA в синтетическом окружении (GPR=0,\n"
-        "      стек 0x10000000); ret внутри исполняемых секций образа продолжаются\n"
+        "      стек 0x10000000); ret внутри исполняемых секций образа продолжаются,\n"
+        "      --follow продолжает и косвенные jmp внутри исполняемых секций\n"
         "  mcvmp stubs <file> [--steps N]\n"
         "      пробник всех кандидатов transitions: dispatch / wild-transfer / limit /\n"
         "      unsupported / error\n"
@@ -297,25 +298,26 @@ const char* emu_reason_label(EmuStop::Reason reason) {
     return "?";
 }
 
-int cmd_probe(const std::string& path, std::uint32_t rva, std::uint64_t max_steps) {
+int cmd_probe(const std::string& path, std::uint32_t rva, std::uint64_t max_steps, bool follow) {
     PeImage pe;
     std::string error;
     if (!pe.parse_file(path, &error)) {
         std::printf("ошибка: %s\n", error.c_str());
         return 1;
     }
-    std::printf("probe %s: старт RVA 0x%X (VA 0x%llX), ImageBase 0x%llX, лимит %llu шагов\n", path.c_str(), rva,
-                static_cast<unsigned long long>(pe.image_base + rva),
-                static_cast<unsigned long long>(pe.image_base), static_cast<unsigned long long>(max_steps));
-    const StubProbeResult r = probe_stub(pe, rva, max_steps);
+    std::printf("probe %s: старт RVA 0x%X (VA 0x%llX), ImageBase 0x%llX, лимит %llu шагов, follow=%s\n",
+                path.c_str(), rva, static_cast<unsigned long long>(pe.image_base + rva),
+                static_cast<unsigned long long>(pe.image_base), static_cast<unsigned long long>(max_steps),
+                follow ? "да" : "нет");
+    const StubProbeResult r = probe_stub(pe, rva, max_steps, follow);
     if (!r.ran) {
         std::printf("  не запущен: %s\n", r.message.c_str());
         return 1;
     }
     std::printf("  итог: %s (причина остановки: %s)\n", probe_outcome_label(r.outcome),
                 emu_reason_label(r.stop_reason));
-    std::printf("  шагов: %llu, продолжено ret внутри исполняемых секций: %d\n",
-                static_cast<unsigned long long>(r.steps), r.chained_rets);
+    std::printf("  шагов: %llu, продолжено ret внутри исполняемых секций: %d, продолжено косвенных jmp: %d\n",
+                static_cast<unsigned long long>(r.steps), r.chained_rets, r.chained_indirect_jmps);
     if (r.stop_reason == EmuStop::Reason::Ret || r.stop_reason == EmuStop::Reason::IndirectJmp) {
         const char* kind = r.stop_reason == EmuStop::Reason::Ret ? "ret" : "indirect jmp";
         if (r.target_in_image) {
@@ -511,6 +513,7 @@ int main(int argc, char** argv) {
         }
         std::uint64_t rva = 0;
         std::uint64_t steps = 100000;
+        bool follow = false;
         if (!parse_u64(argv[3], rva) || rva > 0xFFFFFFFFull) {
             std::printf("ошибка: некорректный RVA\n");
             return 2;
@@ -521,12 +524,14 @@ int main(int argc, char** argv) {
                     std::printf("ошибка: некорректное значение --steps\n");
                     return 2;
                 }
+            } else if (std::strcmp(argv[i], "--follow") == 0) {
+                follow = true;
             } else {
                 print_usage();
                 return 2;
             }
         }
-        return cmd_probe(argv[2], static_cast<std::uint32_t>(rva), steps);
+        return cmd_probe(argv[2], static_cast<std::uint32_t>(rva), steps, follow);
     }
     if (command == "stubs") {
         if (argc < 3) {
