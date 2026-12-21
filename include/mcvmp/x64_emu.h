@@ -128,7 +128,7 @@ private:
 };
 
 // Раскладывает PE-образ в память эмулятора по ImageBase.
-class PeImage;
-void load_pe_into_memory(Memory& mem, const PeImage& pe);
+struct PeImage;
+void load_pe_into_memory(Memory& mem, const struct PeImage& pe);
 
 }  // namespace mcvmp
