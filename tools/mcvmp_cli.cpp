@@ -202,12 +202,20 @@ int cmd_transitions(const std::string& path) {
         return 1;
     }
     const std::vector<SectionTransition> transitions = scan_vmp_transitions(pe, &error);
+    std::size_t stub_candidates = 0;
+    for (const SectionTransition& t : transitions) {
+        if (!t.stub_runtime && t.target_runtime) {
+            ++stub_candidates;
+        }
+    }
     std::printf("кандидатов переходов (push imm32; call/jmp в другую исполняемую секцию): %zu\n",
                 transitions.size());
+    std::printf("из них кандидатов стабов original -> runtime: %zu\n", stub_candidates);
     for (std::size_t i = 0; i < transitions.size(); ++i) {
         const SectionTransition& t = transitions[i];
-        std::printf("  [%zu] stub %s RVA 0x%X: push 0x%X; %s -> %s RVA 0x%X\n", i, t.stub_section.c_str(),
-                    t.stub_rva, t.imm32, t.opcode == 0xE8 ? "call" : "jmp", t.target_section.c_str(), t.target_rva);
+        std::printf("  [%zu] stub %s RVA 0x%X: push 0x%X; %s -> %s RVA 0x%X  [%s -> %s]\n", i, t.stub_section.c_str(),
+                    t.stub_rva, t.imm32, t.opcode == 0xE8 ? "call" : "jmp", t.target_section.c_str(), t.target_rva,
+                    t.stub_runtime ? "runtime" : "original", t.target_runtime ? "runtime" : "original");
     }
     return 0;
 }

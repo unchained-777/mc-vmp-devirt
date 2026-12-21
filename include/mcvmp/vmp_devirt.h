@@ -34,9 +34,15 @@ struct SectionTransition {
     std::uint8_t opcode = 0;  // 0xE8 call / 0xE9 jmp
     std::string stub_section;
     std::string target_section;
+    bool stub_runtime = false;    // эвристика: секция похожа на runtime-секцию VMProtect
+    bool target_runtime = false;
 };
 
 std::vector<SectionTransition> scan_vmp_transitions(const PeImage& pe, std::string* diagnostic = nullptr);
+
+// Эвристика для распакованных образов: нестандартное имя + executable + энтропия >= 6.9
+// (у оригинального .text энтропия обычно 6.0–6.8, у runtime-секций VMProtect — 6.9–7.9).
+bool is_runtime_section_candidate(const PeImage& pe, const PeSection& section);
 
 // Профиль VM, восстановленный эмуляцией vm_entry: роли регистров, раскладка
 // контекста (слот -> исходный GPR) и таблица обработчиков.

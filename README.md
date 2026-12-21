@@ -191,13 +191,15 @@ L3:  // VIP 0x14000546D
 `mcvmp transitions` ищет в распакованных образах кандидатов виртуализированных стабов
 VMProtect 3.x — `push imm32; call/jmp rel32` из одной исполняемой секции в другую
 (у реального VMProtect `imm32` — не RVA байткода, а зашифрованный/относительный
-идентификатор). На трёх распакованных DLL найдено:
+идентификатор). Секции помечаются как `original`/`runtime` эвристикой: нестандартное
+имя + executable + энтропия ≥ 6.9 (у оригинального `.text` — 6.0–6.8, у runtime-секций
+VMProtect — 6.9–7.9). На трёх распакованных DLL найдено:
 
-| Образ | Кандидатов | Примеры |
-| --- | ---: | --- |
-| `AntiAutistLeak.unpacked.dll` | 18 | `.text` RVA `0x833C`: `push 0x6CB16880; call -> .6OU 0x2C2F60`; ещё 6 из `.text` → `.6OU`, остальные `.hnd`/`.6OU` ↔ `.text`/`.6OU` |
-| `stark_crypto.unpacked.dll` | 3 | `lllillli` RVA `0x6175`: `push 0xA907FEA1; call -> iillliil 0x44988A`; ещё 2 `jmp`-перехода между runtime-секциями |
-| `protection.unpacked.dll` | 1 | `.text` RVA `0x7D994`: `push 0x50FFF83F; call -> .Hm\| 0x4029C4` |
+| Образ | Всего переходов | Кандидатов стабов original → runtime | Примеры |
+| --- | ---: | ---: | --- |
+| `AntiAutistLeak.unpacked.dll` | 18 | 7 | все 7 — `.text` → `.6OU`, напр. `.text` RVA `0x833C`: `push 0x6CB16880; call -> .6OU 0x2C2F60`; остальные — `.6OU`/`.hnd`/`.text` внутри runtime |
+| `stark_crypto.unpacked.dll` | 3 | 1 | `lllillli` RVA `0x6175`: `push 0xA907FEA1; call -> iillliil 0x44988A`; ещё 2 `jmp`-перехода runtime → runtime |
+| `protection.unpacked.dll` | 1 | 1 | `.text` RVA `0x7D994`: `push 0x50FFF83F; call -> .Hm\| 0x4029C4` |
 
 Это разметка кандидатов для следующего слоя — анализа реального VM-входа/диспетчера;
 сам профиль VM и лифтинг пока работают на фикстурах.
