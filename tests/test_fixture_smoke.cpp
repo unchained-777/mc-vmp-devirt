@@ -66,6 +66,45 @@ int main() {
                 break;
             }
         }
+        // Профиль VM восстанавливается эмуляцией vm_entry.
+        if (entries.size() == fixture.entries.size()) {
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                VmProfile profile;
+                std::string perr;
+                if (!discover_profile(pe, entries[i], profile, &perr)) {
+                    std::printf("[FAIL] seed %llu: discover_profile(%zu): %s\n", static_cast<unsigned long long>(seed), i,
+                                perr.c_str());
+                    ++failures;
+                    continue;
+                }
+                if (profile.reg_vip != fixture.role_reg[0] || profile.reg_vsp != fixture.role_reg[1] ||
+                    profile.reg_key != fixture.role_reg[2] || profile.reg_table != fixture.role_reg[3] ||
+                    profile.reg_ctx != fixture.role_reg[4]) {
+                    std::printf("[FAIL] seed %llu: роли регистров не совпали\n", static_cast<unsigned long long>(seed));
+                    ++failures;
+                }
+                if (profile.flags_slot != fixture.flags_slot) {
+                    std::printf("[FAIL] seed %llu: flags_slot\n", static_cast<unsigned long long>(seed));
+                    ++failures;
+                }
+                for (int slot = 0; slot < 16; ++slot) {
+                    if (profile.slot_to_reg[static_cast<std::size_t>(slot)] != fixture.slot_to_reg[slot]) {
+                        std::printf("[FAIL] seed %llu: slot_to_reg[%d]\n", static_cast<unsigned long long>(seed), slot);
+                        ++failures;
+                        break;
+                    }
+                }
+                if (profile.entry_regs.gpr[profile.reg_key] != fixture.entries[i].first_handler_key) {
+                    std::printf("[FAIL] seed %llu: ключ на входе в первый обработчик\n",
+                                static_cast<unsigned long long>(seed));
+                    ++failures;
+                }
+                if (profile.table_va != fixture.table_va || profile.bytecode_va != fixture.entries[i].bytecode_va) {
+                    std::printf("[FAIL] seed %llu: table_va/bytecode_va\n", static_cast<unsigned long long>(seed));
+                    ++failures;
+                }
+            }
+        }
         if (seed == 1) {
             std::printf("seed 1: файл %zu байт, входов %zu, байткод 0: %zu инструкций, байткод 1: %zu инструкций, "
                         "roles: vip=%s vsp=%s key=%s table=%s ctx=%s\n",

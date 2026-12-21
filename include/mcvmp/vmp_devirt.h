@@ -1,11 +1,14 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <iosfwd>
 #include <string>
 #include <vector>
 
 #include "mcvmp/pe_image.h"
 #include "mcvmp/vmp_defs.h"
+#include "mcvmp/x64_emu.h"
 
 namespace mcvmp {
 
@@ -19,5 +22,70 @@ struct VmEntryPoint {
 };
 
 std::vector<VmEntryPoint> scan_vm_entries(const PeImage& pe, std::string* diagnostic = nullptr);
+
+// Профиль VM, восстановленный эмуляцией vm_entry: роли регистров, раскладка
+// контекста (слот -> исходный GPR) и таблица обработчиков.
+struct VmProfile {
+    int reg_vip = -1;
+    int reg_vsp = -1;
+    int reg_key = -1;
+    int reg_table = -1;
+    int reg_ctx = -1;
+    int flags_slot = -1;
+    std::array<int, 16> slot_to_reg{};  // -1 для слота флагов
+    std::uint32_t bytecode_rva = 0;
+    std::uint64_t bytecode_va = 0;
+    std::uint64_t table_va = 0;
+    std::uint64_t first_handler_va = 0;
+    std::array<std::uint64_t, 64> handler_table{};
+    Registers entry_regs;  // состояние регистров на входе в первый обработчик
+};
+
+bool discover_profile(const PeImage& pe, const VmEntryPoint& entry, VmProfile& out, std::string* error = nullptr);
+
+// Результат чёрно-ящичной классификации обработчика по его машинному коду.
+struct HandlerInfo {
+    bool valid = false;
+    VmOp op = VmOp::VmExit;
+    VmCond cond = VmCond::E;
+    OperandKind operand = OperandKind::None;
+};
+
+bool classify_handler(const PeImage& pe, const VmProfile& profile, std::uint64_t handler_va, HandlerInfo& out,
+                      std::string* error = nullptr);
+
+struct ClassifiedTable {
+    std::array<HandlerInfo, 64> handlers;
+};
+
+bool classify_table(const PeImage& pe, const VmProfile& profile, ClassifiedTable& out, std::string* error = nullptr);
+
+// Лифтинг байткода: обход CFG с исполнением обработчиков и форком на Jcc.
+struct LiftedInstruction {
+    std::uint64_t vip = 0;
+    VmOp op = VmOp::VmExit;
+    int slot = -1;
+    std::uint64_t imm = 0;
+    VmCond cond = VmCond::E;
+    std::uint64_t target = 0;       // для Jmp/Jcc
+    std::uint64_t fallthrough = 0;  // для Jcc
+    std::uint64_t handler_va = 0;
+};
+
+struct LiftedBlock {
+    std::uint64_t start_vip = 0;
+    std::vector<LiftedInstruction> instructions;
+};
+
+struct LiftedEntry {
+    std::uint64_t bytecode_va = 0;
+    std::vector<LiftedBlock> blocks;
+    int instruction_count = 0;
+};
+
+bool lift_entry(const PeImage& pe, const VmEntryPoint& entry, const VmProfile& profile, const ClassifiedTable& table,
+                LiftedEntry& out, std::string* error = nullptr, int max_instructions = 4096);
+
+void print_lifted_entry(const LiftedEntry& lifted, const VmProfile& profile, std::ostream& os);
 
 }  // namespace mcvmp
