@@ -178,6 +178,14 @@ private:
     std::uint64_t image_size_ = 0;
 };
 
+std::uint64_t rotate_left64(std::uint64_t value, int rot) {
+    rot &= 63;
+    if (rot == 0) {
+        return value;
+    }
+    return (value << rot) | (value >> (64 - rot));
+}
+
 std::uint64_t eval_binary(VmOp op, std::uint64_t a, std::uint64_t b) {
     switch (op) {
         case VmOp::Add64:
@@ -609,6 +617,74 @@ bool classify_impl(const ProbeHarness& harness, const VmProfile& profile, std::u
     }
 
     if (d_vsp == 0) {
+        // vSetKey64: не трогает стек/контекст/память, сдвигает VIP на 9 и
+        // перезаписывает KEY открытым imm64 (независимо от входного ключа).
+        // После диспетчера KEY = rol64(imm, rot) ^ байт_следующего_опкода.
+        bool setkey_shape = true;
+        for (const Trial& t : trials) {
+            bool external = false;
+            for (const MemoryAccess& access : t.log) {
+                if (!harness.is_internal(access)) {
+                    external = true;
+                    break;
+                }
+            }
+            if (vip_delta(t) != 9 || !ctx_unchanged(t) || external) {
+                setkey_shape = false;
+                break;
+            }
+        }
+        if (setkey_shape) {
+            int matched_rot = -1;
+            bool ambiguous = false;
+            for (int rot = 0; rot < 64; ++rot) {
+                bool ok = true;
+                for (const Trial& t : trials) {
+                    std::uint64_t raw = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        raw |= static_cast<std::uint64_t>(t.in.vip_bytes[1 + i]) << (8 * i);
+                    }
+                    const std::uint64_t next_byte = t.in.vip_bytes[9];
+                    if (t.final_key != (rotate_left64(raw, rot) ^ next_byte)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    if (matched_rot == -1) {
+                        matched_rot = rot;
+                    } else {
+                        ambiguous = true;
+                    }
+                }
+            }
+            if (matched_rot >= 0 && !ambiguous) {
+                bool key_independent = true;
+                for (int pair = 0; pair < 2 && key_independent; ++pair) {
+                    ProbeInputs in1 = random_inputs(rng);
+                    ProbeInputs in2 = in1;
+                    in2.key = in1.key ^ (0x9E3779B97F4A7C15ull + static_cast<std::uint64_t>(pair) * 0x101ull);
+                    Trial t1;
+                    Trial t2;
+                    std::string run_error;
+                    if (!harness.run(in1, handler_va, t1, &run_error) || !harness.run(in2, handler_va, t2, &run_error)) {
+                        if (error != nullptr) {
+                            *error = run_error;
+                        }
+                        return false;
+                    }
+                    if (t1.stop.reason != EmuStop::Reason::IndirectJmp ||
+                        t2.stop.reason != EmuStop::Reason::IndirectJmp || t1.final_key != t2.final_key) {
+                        key_independent = false;
+                    }
+                }
+                if (key_independent) {
+                    out = HandlerInfo{true, VmOp::SetKey64, VmCond::E, OperandKind::Imm64Plain};
+                    return true;
+                }
+            }
+        }
+
         // Деление: 2 pop (делимое, делитель) + 2 push (частное наверху, остаток ниже).
         bool all_ok = true;
         for (const Trial& t : trials) {

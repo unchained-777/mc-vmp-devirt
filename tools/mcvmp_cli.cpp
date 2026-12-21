@@ -21,8 +21,9 @@ void print_usage() {
         "Команды:\n"
         "  mcvmp scan <file.exe>\n"
         "      найти VM-входы (push imm32; call/jmp vm_entry)\n"
-        "  mcvmp devirt <file.exe> [--entry N] [--max-instructions N]\n"
+        "  mcvmp devirt <file.exe> [--entry N] [--max-instructions N] [--pseudo]\n"
         "      восстановить профиль VM, классифицировать обработчики и поднять байткод\n"
+        "      (--pseudo дополнительно печатает стековую свёртку IR в псевдо-C)\n"
         "  mcvmp gen-fixture <out.exe> [--seed N]\n"
         "      сгенерировать синтетический защищённый PE для демонстрации\n");
 }
@@ -60,7 +61,7 @@ int cmd_scan(const std::string& path) {
     return 0;
 }
 
-int cmd_devirt(const std::string& path, std::uint64_t entry_index, int max_instructions) {
+int cmd_devirt(const std::string& path, std::uint64_t entry_index, int max_instructions, bool show_pseudo) {
     PeImage pe;
     std::string error;
     if (!pe.parse_file(path, &error)) {
@@ -101,6 +102,9 @@ int cmd_devirt(const std::string& path, std::uint64_t entry_index, int max_instr
     }
     std::printf("блоков: %zu, инструкций: %d\n", lifted.blocks.size(), lifted.instruction_count);
     print_lifted_entry(lifted, profile, std::cout);
+    if (show_pseudo) {
+        std::cout << "\n--- псевдо-C ---\n" << lift_to_pseudocode(lifted, profile);
+    }
     return 0;
 }
 
@@ -149,6 +153,7 @@ int main(int argc, char** argv) {
         }
         std::uint64_t entry_index = 0;
         std::uint64_t max_instructions = 4096;
+        bool show_pseudo = false;
         for (int i = 3; i < argc; ++i) {
             if (std::strcmp(argv[i], "--entry") == 0 && i + 1 < argc) {
                 if (!parse_u64(argv[++i], entry_index)) {
@@ -160,12 +165,14 @@ int main(int argc, char** argv) {
                     std::printf("ошибка: некорректное значение --max-instructions\n");
                     return 2;
                 }
+            } else if (std::strcmp(argv[i], "--pseudo") == 0) {
+                show_pseudo = true;
             } else {
                 print_usage();
                 return 2;
             }
         }
-        return cmd_devirt(argv[2], entry_index, static_cast<int>(max_instructions));
+        return cmd_devirt(argv[2], entry_index, static_cast<int>(max_instructions), show_pseudo);
     }
     if (command == "gen-fixture") {
         if (argc < 3) {

@@ -88,4 +88,8 @@ bool lift_entry(const PeImage& pe, const VmEntryPoint& entry, const VmProfile& p
 
 void print_lifted_entry(const LiftedEntry& lifted, const VmProfile& profile, std::ostream& os);
 
+// Стековая свёртка IR в псевдо-C: временные переменные, арифметика, память,
+// нормализация ключа и переходы по меткам блоков.
+std::string lift_to_pseudocode(const LiftedEntry& lifted, const VmProfile& profile);
+
 }  // namespace mcvmp

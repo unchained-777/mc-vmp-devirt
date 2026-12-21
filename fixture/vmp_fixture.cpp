@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <stdexcept>
 
 #include "mcvmp/x64_emu.h"
 
@@ -474,7 +475,9 @@ struct BytecodeEncoder {
             case OperandKind::None:
                 break;
         }
-        key_prev = key_handler;
+        // vSetKey64 перезаписывает KEY операндом, поэтому следующая инструкция
+        // шифруется уже относительно нового ключа (а не key_handler).
+        key_prev = (insn.op == VmOp::SetKey64) ? insn.imm : key_handler;
     }
 };
 
@@ -623,6 +626,12 @@ void emit_handler(Asm& a, const SemSpec& spec, const EmitCtx& ctx, Rng& rng) {
             a.alu_rr(6, t1, K, 4);
             advance_vip(5);
             push_value(t1);
+            break;
+        }
+        case VmOp::SetKey64: {
+            a.mov_rm(t1, V, -1, 0, 1, 8);  // новый ключ (открытый imm64)
+            a.mov_rr(K, t1, 8);
+            advance_vip(9);
             break;
         }
         case VmOp::Add64:
@@ -890,8 +899,8 @@ std::vector<SemSpec> build_semantic_pool() {
         VmOp::PushImm64, VmOp::PushImm32, VmOp::PushReg64, VmOp::PushReg32, VmOp::PopReg64, VmOp::PopReg32,
         VmOp::Add64,     VmOp::Add32,     VmOp::Nor64,     VmOp::Nor32,     VmOp::Nand64,  VmOp::Shl64,
         VmOp::Shr64,     VmOp::Mul64,     VmOp::Div64,     VmOp::Idiv64,    VmOp::Shld64,  VmOp::Shrd64,
-        VmOp::ReadMem64, VmOp::WriteMem64, VmOp::PushVSP,  VmOp::PopVSP,    VmOp::PushFlags, VmOp::PopFlags,
-        VmOp::Jmp,       VmOp::VmExit};
+        VmOp::SetKey64,  VmOp::ReadMem64, VmOp::WriteMem64, VmOp::PushVSP,  VmOp::PopVSP,    VmOp::PushFlags,
+        VmOp::PopFlags,  VmOp::Jmp,       VmOp::VmExit};
     std::vector<SemSpec> pool;
     for (VmOp op : kBaseOps) {
         pool.push_back(SemSpec{op, VmCond::E});
@@ -1090,6 +1099,7 @@ FixtureImage generate_fixture(std::uint64_t seed) {
             reg_insn(VmOp::PushReg64, slot_of(REG_RDI)),
             simple(VmOp::Nor32),
             reg_insn(VmOp::PopReg64, slot_of(REG_RCX)),
+            FixtureInsn{VmOp::SetKey64, -1, rng.next() | 1ull, VmCond::E},
             simple(VmOp::VmExit),
         };
         const std::uint64_t start_vip = enc.bytecode_va;
@@ -1108,7 +1118,7 @@ FixtureImage generate_fixture(std::uint64_t seed) {
         image.entries.push_back(entry);
     }
 
-    // --- Точка входа 1: ветвление Jcc, безусловные Jmp, два блока с VmExit ---
+    // --- Точка входа 1: Jcc, слияние ветвей через vSetKey64 (нормализация ключа) ---
     {
         FixtureEntryTruth entry;
         entry.stub_va = kImageBase + kStub1Rva;
@@ -1116,6 +1126,7 @@ FixtureImage generate_fixture(std::uint64_t seed) {
         entry.bytecode_rva = kBytecode1Rva;
         entry.bytecode_va = kImageBase + kBytecode1Rva;
         const VmCond cond = static_cast<VmCond>(rng.below(16));
+        const std::uint64_t join_key = rng.next() | 1ull;
         std::vector<FixtureInsn> blockA = {
             reg_insn(VmOp::PushReg64, slot_of(REG_RCX)),
             reg_insn(VmOp::PushReg64, slot_of(REG_RDX)),
@@ -1135,70 +1146,81 @@ FixtureImage generate_fixture(std::uint64_t seed) {
             push_imm64(0),
             simple(VmOp::Jmp),
         };
-        std::vector<FixtureInsn> blockD = {
-            reg_insn(VmOp::PushReg64, slot_of(REG_RAX)),
-            push_imm64(0xCAFE),
-            simple(VmOp::Add64),
-            reg_insn(VmOp::PopReg64, slot_of(REG_RCX)),
-            simple(VmOp::VmExit),
-        };
         std::vector<FixtureInsn> blockC = {
             push_imm64(0xAAAABBBBCCCCDDDDull),
             push_imm64(addr3),
             simple(VmOp::WriteMem64),
             push_imm64(addr3),
             simple(VmOp::ReadMem64),
-            reg_insn(VmOp::PushReg32, slot_of(REG_RDX)),
-            simple(VmOp::Nor32),
             reg_insn(VmOp::PopReg64, slot_of(REG_RAX)),
+            FixtureInsn{VmOp::SetKey64, -1, 0, VmCond::E},  // ключ подбирается в цикле ниже
             push_imm64(0),
             simple(VmOp::Jmp),
         };
-        std::vector<FixtureInsn> blockE = {
+        std::vector<FixtureInsn> blockD = {
+            FixtureInsn{VmOp::SetKey64, -1, join_key, VmCond::E},
             reg_insn(VmOp::PushReg64, slot_of(REG_RAX)),
             simple(VmOp::PushFlags),
             reg_insn(VmOp::PopReg64, slot_of(REG_RDX)),
+            push_imm64(0xCAFE),
+            simple(VmOp::Add64),
+            reg_insn(VmOp::PopReg64, slot_of(REG_RCX)),
+            reg_insn(VmOp::PopReg64, slot_of(REG_RBX)),
             simple(VmOp::VmExit),
         };
 
-        // Физическая раскладка: A, B, D, C, E (A проваливается в B, цель A — C).
+        // Раскладка: A, B, C, D; A проваливается в B, цель A — C, B и C прыгают в D.
         const int sizeA = block_size(blockA);
         const int sizeB = block_size(blockB);
-        const int sizeD = block_size(blockD);
         const int sizeC = block_size(blockC);
-        const int sizeE = block_size(blockE);
+        const int sizeD = block_size(blockD);
         const int offA = 0;
         const int offB = offA + sizeA;
-        const int offD = offB + sizeB;
-        const int offC = offD + sizeD;
-        const int offE = offC + sizeC;
+        const int offC = offB + sizeB;
+        const int offD = offC + sizeC;
         const std::uint64_t vaC = entry.bytecode_va + static_cast<std::uint64_t>(offC);
         const std::uint64_t vaD = entry.bytecode_va + static_cast<std::uint64_t>(offD);
-        const std::uint64_t vaE = entry.bytecode_va + static_cast<std::uint64_t>(offE);
         blockA[3].imm = vaC;
         blockB[8].imm = vaD;
-        blockC[8].imm = vaE;
+        blockC[7].imm = vaD;
 
         BytecodeEncoder enc;
         enc.table = table;
         enc.rng = &rng;
         enc.key_rotation = image.key_rotation;
         enc.bytecode_va = entry.bytecode_va;
-        std::uint64_t key = image.initial_key;
-        auto encode_block = [&](const std::vector<FixtureInsn>& ops) {
+        auto append_block = [&](BytecodeEncoder& encoder, const std::vector<FixtureInsn>& ops, std::uint64_t& key) {
             for (const FixtureInsn& insn : ops) {
-                enc.append(insn, key);
+                encoder.append(insn, key);
             }
-            return key;
         };
-        encode_block(blockA);
+        std::uint64_t key = image.initial_key;
+        append_block(enc, blockA, key);
         const std::uint64_t key_after_a = key;  // ключ на входе в обработчик Jcc
-        encode_block(blockB);
-        encode_block(blockD);
-        key = key_after_a;  // цель ветки C начинается с тем же ключом диспетчера
-        encode_block(blockC);
-        encode_block(blockE);
-        (void)sizeE;
+        append_block(enc, blockB, key);
+        const std::uint64_t key_after_b = key;  // ключ на входе в Jmp ветки B
+        // Ветвь C подбирается так, чтобы ключ на её Jmp совпал с ключом ветки B
+        // по младшим 6 битам: тогда опкод vSetKey64 в D декодируется из обеих ветвей.
+        bool matched = false;
+        int attempts = 0;
+        while (!matched && attempts < 200000) {
+            ++attempts;
+            std::vector<FixtureInsn> block_c_try = blockC;
+            block_c_try[6].imm = rng.next() | 1ull;  // ключ vSetKey64 в ветви C
+            BytecodeEncoder attempt = enc;
+            std::uint64_t key_c = key_after_a;
+            append_block(attempt, block_c_try, key_c);
+            if ((key_c & 63ull) == (key_after_b & 63ull)) {
+                enc = std::move(attempt);
+                matched = true;
+            }
+        }
+        if (!matched) {
+            throw std::runtime_error("не удалось согласовать младшие 6 бит ключа ветвей B и C");
+        }
+        std::uint64_t key_d = key_after_b;  // младшие 6 бит совпадают с ключом ветки C
+        append_block(enc, blockD, key_d);
+        (void)sizeD;
 
         FixtureTruthBlock ta;
         ta.start_vip = entry.bytecode_va + static_cast<std::uint64_t>(offA);
@@ -1209,30 +1231,25 @@ FixtureImage generate_fixture(std::uint64_t seed) {
         ta.fallthrough = entry.bytecode_va + static_cast<std::uint64_t>(offB);
         FixtureTruthBlock tb;
         tb.start_vip = entry.bytecode_va + static_cast<std::uint64_t>(offB);
-        tb.end_vip = entry.bytecode_va + static_cast<std::uint64_t>(offD);
+        tb.end_vip = entry.bytecode_va + static_cast<std::uint64_t>(offC);
         tb.terminator = VmOp::Jmp;
         tb.target = vaD;
-        FixtureTruthBlock td;
-        td.start_vip = entry.bytecode_va + static_cast<std::uint64_t>(offD);
-        td.end_vip = entry.bytecode_va + static_cast<std::uint64_t>(offC);
-        td.terminator = VmOp::VmExit;
         FixtureTruthBlock tc;
         tc.start_vip = entry.bytecode_va + static_cast<std::uint64_t>(offC);
-        tc.end_vip = entry.bytecode_va + static_cast<std::uint64_t>(offE);
+        tc.end_vip = entry.bytecode_va + static_cast<std::uint64_t>(offD);
         tc.terminator = VmOp::Jmp;
-        tc.target = vaE;
-        FixtureTruthBlock te;
-        te.start_vip = entry.bytecode_va + static_cast<std::uint64_t>(offE);
-        te.end_vip = entry.bytecode_va + static_cast<std::uint64_t>(offE + sizeE);
-        te.terminator = VmOp::VmExit;
+        tc.target = vaD;
+        FixtureTruthBlock td;
+        td.start_vip = entry.bytecode_va + static_cast<std::uint64_t>(offD);
+        td.end_vip = entry.bytecode_va + static_cast<std::uint64_t>(offD + sizeD);
+        td.terminator = VmOp::VmExit;
 
-        entry.blocks = {ta, tb, td, tc, te};
+        entry.blocks = {ta, tb, tc, td};
         entry.ops = enc.truth_ops;
         entry.first_handler_key = enc.first_handler_key;
         std::memcpy(data.data() + (kBytecode1Rva - kDataRva), enc.buf.data(), enc.buf.size());
         image.entries.push_back(entry);
     }
-
     // --- Текст: stub'ы, vm_entry, диспетчер, 64 уникальных обработчика ---
     std::vector<int> scratch(registers.begin() + 5, registers.end());
     EmitCtx emit_ctx;

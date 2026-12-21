@@ -114,10 +114,19 @@ bool lift_entry(const PeImage& pe, const VmEntryPoint& entry, const VmProfile& p
         auto visited = visited_keys.find(start_vip);
         if (visited != visited_keys.end()) {
             if (visited->second != start_key) {
-                if (error != nullptr) {
-                    *error = "конфликт ключа в вершине " + hex64(start_vip) + ": разные пути дают разные ключи";
+                // Слияние путей с разными ключами допустимо, если первая же
+                // инструкция вершины — vSetKey64: она нормализует KEY, и дальше
+                // оба пути дают одинаковый листинг.
+                const int idx = table_index_for(profile, current.emu.regs.rip);
+                const bool normalizes =
+                    idx >= 0 && table.handlers[static_cast<std::size_t>(idx)].valid &&
+                    table.handlers[static_cast<std::size_t>(idx)].op == VmOp::SetKey64;
+                if (!normalizes) {
+                    if (error != nullptr) {
+                        *error = "конфликт ключа в вершине " + hex64(start_vip) + ": разные пути дают разные ключи";
+                    }
+                    return false;
                 }
-                return false;
             }
             continue;
         }
@@ -333,6 +342,9 @@ void print_lifted_entry(const LiftedEntry& lifted, const VmProfile& profile, std
                     break;
                 case VmOp::PushImm32:
                     os << " 0x" << std::hex << std::uppercase << (insn.imm & 0xFFFFFFFFull) << std::dec;
+                    break;
+                case VmOp::SetKey64:
+                    os << " 0x" << std::hex << std::uppercase << insn.imm << std::dec;
                     break;
                 case VmOp::Jcc:
                     os << " " << vm_cond_name(insn.cond) << " -> 0x" << std::hex << std::uppercase << insn.target

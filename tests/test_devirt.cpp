@@ -220,6 +220,40 @@ int main() {
                 continue;
             }
             check_lift(seed, fixture.entries[i], lifted);
+            {
+                const std::string pseudo = lift_to_pseudocode(lifted, profile);
+                if (pseudo.find("return;") == std::string::npos || pseudo.find("KEY = 0x") == std::string::npos) {
+                    fail(seed, "псевдо-C не содержит return/KEY");
+                }
+                if (i == 0) {
+                    if (pseudo.find("vRAX =") == std::string::npos ||
+                        pseudo.find("*(uint64_t*)") == std::string::npos) {
+                        fail(seed, "псевдо-C входа 0 не содержит ожидаемых выражений");
+                    }
+                } else {
+                    if (pseudo.find("if (") == std::string::npos || pseudo.find("goto L") == std::string::npos) {
+                        fail(seed, "псевдо-C входа 1 не содержит ветвлений/меток");
+                    }
+                    if (lifted.blocks.size() != 4) {
+                        fail(seed, "во входе 1 ожидается 4 блока (join-граф)");
+                    }
+                    int setkey_count = 0;
+                    int exit_count = 0;
+                    for (const LiftedBlock& block : lifted.blocks) {
+                        for (const LiftedInstruction& insn : block.instructions) {
+                            if (insn.op == VmOp::SetKey64) {
+                                ++setkey_count;
+                            }
+                            if (insn.op == VmOp::VmExit) {
+                                ++exit_count;
+                            }
+                        }
+                    }
+                    if (setkey_count != 2 || exit_count != 1) {
+                        fail(seed, "join-граф: ожидаются 2 vSetKey64 и один vVmExit");
+                    }
+                }
+            }
 
             if (seed == 1 && i == 0) {
                 std::ostringstream text;

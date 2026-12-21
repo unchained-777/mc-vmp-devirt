@@ -25,6 +25,7 @@ enum class VmOp : std::uint8_t {
     Idiv64,
     Shld64,
     Shrd64,
+    SetKey64,
     ReadMem64,
     WriteMem64,
     PushVSP,
@@ -75,6 +76,7 @@ const char* operand_kind_name(OperandKind kind);
 inline int vm_insn_size(VmOp op) {
     switch (op) {
         case VmOp::PushImm64:
+        case VmOp::SetKey64:
             return 9;
         case VmOp::PushImm32:
             return 5;
@@ -97,6 +99,8 @@ inline OperandKind operand_kind_for(VmOp op) {
             return OperandKind::Slot4XorKey;
         case VmOp::PushImm64:
             return OperandKind::Imm64XorKey;
+        case VmOp::SetKey64:
+            return OperandKind::Imm64Plain;
         case VmOp::PushImm32:
             return OperandKind::Imm32XorKey;
         default:
